@@ -77,7 +77,7 @@ enum DataCollector {
             }
         }
         return [AgentChannel.friday, .catpaw, .codex].map { ch in
-            map[ch] ?? QuotaInfo(id: ch.rawValue, channel: ch, statusText: "无缓存", detailText: "未读取到额度缓存")
+            map[ch] ?? QuotaInfo(id: ch.rawValue, channel: ch, statusText: "", detailText: "")
         }
     }
 

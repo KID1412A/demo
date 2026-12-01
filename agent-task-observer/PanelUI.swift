@@ -276,11 +276,13 @@ struct ObserverRootView: View {
                                     .padding(.vertical, 0.5)
                                     .background(Capsule().fill(isSelected ? Color.cyan : Color.white.opacity(0.14)))
                             }
-                            Text(q.statusText)
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.95))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                            if !q.statusText.isEmpty {
+                                Text(q.statusText)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.95))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
                         }
                         Spacer(minLength: 0)
                     }
@@ -297,7 +299,9 @@ struct ObserverRootView: View {
                     .opacity(model.selectedChannel == nil || isSelected ? 1.0 : 0.52)
                 }
                 .buttonStyle(.plain)
-                .help("\(q.channel.rawValue)（点击\(isSelected ? "显示全部" : "仅看此通道任务")）：\(q.detailText)")
+                .help(q.detailText.isEmpty
+                      ? "\(q.channel.rawValue)（点击\(isSelected ? "显示全部" : "仅看此通道任务")）"
+                      : "\(q.channel.rawValue)（点击\(isSelected ? "显示全部" : "仅看此通道任务")）：\(q.detailText)")
             }
         }
         .padding(.horizontal, 10)
