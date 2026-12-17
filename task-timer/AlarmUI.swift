@@ -4,23 +4,25 @@ enum AlarmLayout {
     static let width: CGFloat = 292
     static let baseHeight: CGFloat = 358
     static let scrollExtraHeight: CGFloat = 178
-    static let addExtraHeight: CGFloat = 264
     static let peekWidth: CGFloat = 24
     static let snapThreshold: CGFloat = 24
     static let expandMargin: CGFloat = 14
 }
 
 struct AlarmRootView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: TimerStore
     let onDockTap: () -> Void
     let onExpandTap: () -> Void
     let onQuit: () -> Void
 
     @State private var editingTaskId: UUID? = nil
+    @State private var draftMode: TaskScheduleMode = .interval
     @State private var draftContent = ""
     @State private var draftValue = "5"
     @State private var draftUnit: IntervalUnit = .minute
     @State private var draftRepeating = false
+    @State private var draftAlarmTime: Date = Date().addingTimeInterval(600)
     @State private var draftDayRule: DayRule = .everyday
     @State private var draftLimitWindow = false
     @State private var draftStartHour = 9
@@ -45,9 +47,6 @@ struct AlarmRootView: View {
                     alarmClockBody
                     if let alert = store.activeAlert, needsScrollBanner {
                         scrollCanvas(alert: alert)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    } else if store.isAddingTask {
-                        addTaskDrawer
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
@@ -119,7 +118,7 @@ struct AlarmRootView: View {
             VStack(spacing: 8) {
                 HStack {
                     Button(action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withMotion {
                             if store.isAddingTask {
                                 closeTaskForm()
                             } else {
@@ -128,14 +127,21 @@ struct AlarmRootView: View {
                         }
                     }) {
                         HStack(spacing: 3) {
-                            Image(systemName: store.isAddingTask ? "xmark.circle.fill" : "plus.circle.fill")
+                            Image(systemName: store.isAddingTask ? "chevron.left.circle.fill" : "plus.circle.fill")
                                 .font(.system(size: 13, weight: .semibold))
-                            Text(store.isAddingTask ? "收起" : "新建")
+                            Text(store.isAddingTask ? "返回" : "新建")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         .foregroundColor(Color(red: 0.98, green: 0.78, blue: 0.30))
                     }
                     .buttonStyle(.plain)
+
+                    if store.isAddingTask && store.activeAlert == nil {
+                        Text(editingTaskId == nil ? "新建提醒" : "编辑提醒")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.68))
+                            .transition(.opacity)
+                    }
 
                     Spacer()
 
@@ -173,14 +179,41 @@ struct AlarmRootView: View {
                     }
                 }
 
-                if let alert = store.activeAlert {
-                    ringingFace(alert: alert)
-                } else {
-                    countdownFace
+                // Fixed-size interior stage: smoothly transitions between dashboard and task form without resizing the window.
+                ZStack(alignment: .top) {
+                    if let alert = store.activeAlert {
+                        VStack(spacing: 8) {
+                            ringingFace(alert: alert)
+                            taskListSection
+                        }
+                        .transition(.opacity)
+                    } else if store.isAddingTask {
+                        inlineTaskForm
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .asymmetric(
+                                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                                        removal: .move(edge: .trailing).combined(with: .opacity)
+                                    )
+                            )
+                    } else {
+                        VStack(spacing: 8) {
+                            countdownFace
+                            taskListSection
+                        }
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .asymmetric(
+                                    insertion: .move(edge: .leading).combined(with: .opacity),
+                                    removal: .move(edge: .leading).combined(with: .opacity)
+                                )
+                        )
+                    }
                 }
-
-                // Always-visible Task List section with header & cancel actions
-                taskListSection
+                .frame(height: 252, alignment: .top)
+                .clipped()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -373,7 +406,7 @@ struct AlarmRootView: View {
                     .foregroundColor(.white.opacity(0.62))
                 Spacer()
                 if !store.tasks.isEmpty {
-                    Text("支持编辑或取消")
+                    Text("可开关、编辑或删除")
                         .font(.system(size: 9))
                         .foregroundColor(.white.opacity(0.35))
                 }
@@ -405,13 +438,14 @@ struct AlarmRootView: View {
 
     private func taskRow(_ task: TimerTask) -> some View {
         HStack(spacing: 6) {
-            Button(action: { store.toggleTask(task.id) }) {
-                Image(systemName: task.isEnabled ? "checkmark.circle.fill" : "pause.circle")
-                    .font(.system(size: 13))
-                    .foregroundColor(task.isEnabled ? Color(red: 0.25, green: 0.85, blue: 0.50) : .white.opacity(0.38))
-            }
-            .buttonStyle(.plain)
-            .help(task.isEnabled ? "点击暂停该任务" : "点击重新启用")
+            Toggle("", isOn: Binding(
+                get: { task.isEnabled },
+                set: { store.setTaskEnabled(task.id, $0) }
+            ))
+            .labelsHidden()
+            .toggleStyle(MiniSwitchToggleStyle(onColor: Color(red: 0.22, green: 0.82, blue: 0.48)))
+            .accessibilityLabel(task.isEnabled ? "关闭任务" : "开启任务")
+            .help(task.isEnabled ? "点击关闭该任务（保留配置）" : "点击重新开启该任务")
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
@@ -437,13 +471,13 @@ struct AlarmRootView: View {
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundColor(Color(red: 0.98, green: 0.82, blue: 0.44))
                 } else {
-                    Text("已暂停")
+                    Text("已关闭")
                         .font(.system(size: 9))
                         .foregroundColor(.white.opacity(0.38))
                 }
                 HStack(spacing: 4) {
                     Button("编辑") {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withMotion {
                             openEditTaskForm(task)
                         }
                     }
@@ -454,7 +488,7 @@ struct AlarmRootView: View {
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color(red: 0.98, green: 0.78, blue: 0.30).opacity(0.18)))
 
-                    Button("取消") {
+                    Button("删除") {
                         if editingTaskId == task.id {
                             closeTaskForm()
                         }
@@ -548,92 +582,135 @@ struct AlarmRootView: View {
         }
     }
 
-    // MARK: - Add Task Drawer (with DayRule + Time Window + Optional Shell)
+    // MARK: - Inline Task Form (in-place smooth transition inside clock body)
 
-    private var addTaskDrawer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("输入提醒内容（必填，支持长文本）", text: $draftContent)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11.5))
+    private func withMotion(_ body: () -> Void) {
+        if reduceMotion {
+            body()
+        } else {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86), body)
+        }
+    }
 
-            HStack(spacing: 6) {
-                TextField("5", text: $draftValue)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 48)
-                    .font(.system(size: 11.5, design: .monospaced))
-                Picker("", selection: $draftUnit) {
-                    ForEach(IntervalUnit.allCases) { u in
-                        Text(u.label).tag(u)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 72)
-
-                Toggle("循环", isOn: $draftRepeating)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.9))
-            }
-
-            // Day rule selector: Everyday / Weekdays / Skip CN Holidays
-            VStack(alignment: .leading, spacing: 4) {
-                Text("生效日期")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.62))
-                HStack(spacing: 5) {
-                    ForEach(DayRule.allCases) { rule in
-                        Button(rule.label) { draftDayRule = rule }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(draftDayRule == rule ? .black : .white.opacity(0.8))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(draftDayRule == rule ? Color(red: 0.98, green: 0.78, blue: 0.32) : Color.white.opacity(0.10))
-                            )
-                    }
+    private var inlineTaskForm: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Picker("", selection: Binding(
+                get: { draftMode },
+                set: { next in withMotion { draftMode = next; validationHint = "" } }
+            )) {
+                ForEach(TaskScheduleMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
                 }
             }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
 
-            // Optional active time window (supports daytime & overnight)
-            VStack(alignment: .leading, spacing: 4) {
-                Toggle("仅在指定时间段生效", isOn: $draftLimitWindow)
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.88))
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 7) {
+                    TextField("输入提醒内容（必填，支持长文本）", text: $draftContent)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
 
-                if draftLimitWindow {
-                    HStack(spacing: 4) {
-                        timeStepper(hour: $draftStartHour, minute: $draftStartMin)
-                        Text("~")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.white.opacity(0.6))
-                        timeStepper(hour: $draftEndHour, minute: $draftEndMin)
-                        Spacer()
-                        if draftStartHour * 60 + draftStartMin > draftEndHour * 60 + draftEndMin {
-                            Text("跨午夜")
-                                .font(.system(size: 9))
-                                .foregroundColor(.cyan.opacity(0.85))
+                    if draftMode == .interval {
+                        HStack(spacing: 6) {
+                            TextField("5", text: $draftValue)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 48)
+                                .font(.system(size: 11.5, design: .monospaced))
+                            Picker("", selection: $draftUnit) {
+                                ForEach(IntervalUnit.allCases) { u in
+                                    Text(u.label).tag(u)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 72)
+
+                            Toggle("循环", isOn: $draftRepeating)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.9))
+                        }
+
+                        dayRuleSelector
+
+                        // Optional active time window (supports daytime & overnight)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("仅在指定时间段生效", isOn: Binding(
+                                get: { draftLimitWindow },
+                                set: { next in withMotion { draftLimitWindow = next } }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.88))
+
+                            if draftLimitWindow {
+                                HStack(spacing: 4) {
+                                    timeStepper(hour: $draftStartHour, minute: $draftStartMin)
+                                    Text("~")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundColor(.white.opacity(0.6))
+                                    timeStepper(hour: $draftEndHour, minute: $draftEndMin)
+                                    Spacer()
+                                    if draftStartHour * 60 + draftStartMin > draftEndHour * 60 + draftEndMin {
+                                        Text("跨午夜")
+                                            .font(.system(size: 9))
+                                            .foregroundColor(.cyan.opacity(0.85))
+                                    }
+                                }
+                                .transition(.opacity)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text(draftRepeating ? "提醒时刻" : "提醒时间")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.75))
+                            if draftRepeating {
+                                DatePicker("", selection: $draftAlarmTime, displayedComponents: .hourAndMinute)
+                                    .labelsHidden()
+                                    .datePickerStyle(.stepperField)
+                                    .controlSize(.small)
+                            } else {
+                                DatePicker("", selection: $draftAlarmTime, displayedComponents: [.date, .hourAndMinute])
+                                    .labelsHidden()
+                                    .datePickerStyle(.stepperField)
+                                    .controlSize(.small)
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        Toggle("重复提醒（按生效日期）", isOn: Binding(
+                            get: { draftRepeating },
+                            set: { next in withMotion { draftRepeating = next; validationHint = "" } }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.9))
+
+                        if draftRepeating {
+                            dayRuleSelector
+                                .transition(.opacity)
                         }
                     }
+
+                    TextField("可选：到点自动执行 Shell 命令", text: $draftShell)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 10.5, design: .monospaced))
+
+                    if !validationHint.isEmpty {
+                        Text(validationHint)
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.40))
+                    }
                 }
-            }
-
-            TextField("可选：到点自动执行 Shell 命令", text: $draftShell)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10.5, design: .monospaced))
-
-            if !validationHint.isEmpty {
-                Text(validationHint)
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.40))
+                .padding(.vertical, 2)
             }
 
             HStack {
                 Spacer()
                 Button("取消") {
-                    withAnimation { closeTaskForm() }
+                    withMotion { closeTaskForm() }
                 }
                 .buttonStyle(PillActionStyle(color: Color.gray.opacity(0.45)))
 
@@ -643,14 +720,25 @@ struct AlarmRootView: View {
                         validationHint = "请先输入任务提醒内容"
                         return
                     }
+                    let cal = Calendar.current
+                    let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: draftAlarmTime)
+                    let alarmMinute = (comps.hour ?? 9) * 60 + (comps.minute ?? 0)
+                    let normalizedAlarmDate = cal.date(from: comps) ?? draftAlarmTime
+                    if draftMode == .alarm && !draftRepeating && normalizedAlarmDate <= Date() {
+                        validationHint = "单次闹钟请选择未来的日期和时间"
+                        return
+                    }
                     let v = Int(draftValue.trimmingCharacters(in: .whitespaces)) ?? 5
                     if let editId = editingTaskId {
                         store.updateTask(
                             id: editId,
                             content: trimmed,
+                            scheduleMode: draftMode,
                             value: v,
                             unit: draftUnit,
                             repeating: draftRepeating,
+                            alarmMinuteOfDay: alarmMinute,
+                            alarmDate: normalizedAlarmDate,
                             shell: draftShell,
                             dayRule: draftDayRule,
                             limitTimeWindow: draftLimitWindow,
@@ -660,9 +748,12 @@ struct AlarmRootView: View {
                     } else {
                         store.addTask(
                             content: trimmed,
+                            scheduleMode: draftMode,
                             value: v,
                             unit: draftUnit,
                             repeating: draftRepeating,
+                            alarmMinuteOfDay: alarmMinute,
+                            alarmDate: normalizedAlarmDate,
                             shell: draftShell,
                             dayRule: draftDayRule,
                             limitTimeWindow: draftLimitWindow,
@@ -670,28 +761,62 @@ struct AlarmRootView: View {
                             windowEndMinute: draftEndHour * 60 + draftEndMin
                         )
                     }
-                    withAnimation { closeTaskForm() }
+                    withMotion { closeTaskForm() }
                 }
                 .buttonStyle(PillActionStyle(color: Color(red: 0.24, green: 0.78, blue: 0.48)))
             }
         }
-        .padding(10)
+        .preferredColorScheme(.dark)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(red: 0.14, green: 0.15, blue: 0.19))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.black.opacity(0.32))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.8)
+                )
         )
-        .padding(.horizontal, 10)
-        .padding(.top, 4)
-        .shadow(color: .black.opacity(0.45), radius: 8, y: 4)
+    }
+
+    private var dayRuleSelector: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("生效日期")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.white.opacity(0.62))
+            HStack(spacing: 5) {
+                ForEach(DayRule.allCases) { rule in
+                    Button(rule.label) { draftDayRule = rule }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(draftDayRule == rule ? .black : .white.opacity(0.8))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(draftDayRule == rule ? Color(red: 0.98, green: 0.78, blue: 0.32) : Color.white.opacity(0.10))
+                        )
+                }
+            }
+        }
+    }
+
+    private func defaultAlarmTime() -> Date {
+        let cal = Calendar.current
+        let future = Date().addingTimeInterval(600)
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute], from: future)
+        return cal.date(from: c) ?? future
     }
 
     private func openNewTaskForm() {
         editingTaskId = nil
+        draftMode = .interval
         draftContent = ""
         draftValue = "5"
         draftUnit = .minute
         draftRepeating = false
+        draftAlarmTime = defaultAlarmTime()
         draftDayRule = .everyday
         draftLimitWindow = false
         draftStartHour = 9
@@ -705,10 +830,25 @@ struct AlarmRootView: View {
 
     private func openEditTaskForm(_ task: TimerTask) {
         editingTaskId = task.id
+        draftMode = task.scheduleMode
         draftContent = task.content
         draftValue = "\(task.intervalValue)"
         draftUnit = task.unit
         draftRepeating = task.isRepeating
+        if task.scheduleMode == .alarm {
+            if !task.isRepeating, let date = task.alarmDate {
+                draftAlarmTime = date
+            } else {
+                draftAlarmTime = Calendar.current.date(
+                    bySettingHour: task.alarmMinuteOfDay / 60,
+                    minute: task.alarmMinuteOfDay % 60,
+                    second: 0,
+                    of: Date()
+                ) ?? defaultAlarmTime()
+            }
+        } else {
+            draftAlarmTime = defaultAlarmTime()
+        }
         draftDayRule = task.dayRule
         draftLimitWindow = task.limitTimeWindow
         draftStartHour = task.windowStartMinute / 60
@@ -787,5 +927,40 @@ struct PillActionStyle: ButtonStyle {
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(Capsule().fill(color.opacity(configuration.isPressed ? 0.65 : 0.92)))
+    }
+}
+
+// Custom mini switch so non-activating floating panel never dims active green to gray on focus loss.
+struct MiniSwitchToggleStyle: ToggleStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onColor: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            if reduceMotion {
+                configuration.isOn.toggle()
+            } else {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    configuration.isOn.toggle()
+                }
+            }
+        } label: {
+            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(configuration.isOn ? onColor : Color.white.opacity(0.20))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(configuration.isOn ? 0.22 : 0.16), lineWidth: 0.6)
+                    )
+                    .frame(width: 26, height: 15)
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.32), radius: 1, y: 0.5)
+                    .frame(width: 11, height: 11)
+                    .padding(2)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
