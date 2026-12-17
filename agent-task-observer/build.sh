@@ -9,8 +9,8 @@ INSTALL_APP="/Applications/$APP_NAME.app"
 rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 
-swiftc -O -parse-as-library -framework AppKit -framework SwiftUI \
-  "$DIR/DataCollector.swift" "$DIR/PanelUI.swift" "$DIR/AppMain.swift" \
+swiftc -O -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
+  "$DIR/DataCollector.swift" "$DIR/PanelUI.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
@@ -87,9 +87,13 @@ for sz in 16 32 128 256 512; do
   dbl=$((sz * 2))
   sips -z $dbl $dbl "$ICONSET_DIR/icon_1024.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
 done
+sips -z 192 192 "$ICONSET_DIR/icon_1024.png" --out "$BUILD_APP/Contents/Resources/AppIcon-web.png" >/dev/null
 rm -f "$ICONSET_DIR/icon_1024.png"
 iconutil -c icns "$ICONSET_DIR" -o "$BUILD_APP/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$ICONSET_DIR")"
+
+# Codex 通道用的官方图标（任务卡片和额度栏里显示）以及网页版资源，要先放进去再签名
+cp "$DIR/Codex-icon.png" "$DIR/iTerm-icon.png" "$DIR/Ghostty-icon.png" "$DIR/web.html" "$BUILD_APP/Contents/Resources/"
 
 codesign --force --deep --sign - "$BUILD_APP"
 "$BUILD_APP/Contents/MacOS/$APP_NAME" --self-test

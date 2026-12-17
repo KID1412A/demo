@@ -104,9 +104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            alert.content.count > 22 || alert.content.contains("\n") || !alert.shellCommand.isEmpty {
             return AlarmLayout.baseHeight + AlarmLayout.scrollExtraHeight
         }
-        if store.isAddingTask {
-            return AlarmLayout.baseHeight + AlarmLayout.addExtraHeight
-        }
         return AlarmLayout.baseHeight
     }
 
@@ -267,6 +264,16 @@ struct TaskTimerEntry {
             precondition(ScheduleValidator.isTimeAllowed(lateNight, startMin: 22 * 60, endMin: 7 * 60, cal: cal), "Overnight 22:00-07:00 must allow 23:30")
             precondition(!ScheduleValidator.isTimeAllowed(noon, startMin: 22 * 60, endMin: 7 * 60, cal: cal), "Overnight 22:00-07:00 must reject 12:00")
 
+            // Verify alarm scheduling (repeating with holiday skip + one-shot) and legacy JSON decoding
+            let sep30Night = cal.date(from: DateComponents(year: 2026, month: 9, day: 30, hour: 10, minute: 0))!
+            let nextAfterNationalDay = ScheduleValidator.nextAlarmDate(after: sep30Night, minuteOfDay: 9 * 60 + 30, rule: .skipCNHolidays, cal: cal)
+            precondition(ScheduleValidator.dayKey(nextAfterNationalDay, cal: cal) == "2026-10-08", "Alarm skipCNHolidays should jump over Oct 1-7 to 2026-10-08")
+            let alarmComps = cal.dateComponents([.hour, .minute], from: nextAfterNationalDay)
+            precondition(alarmComps.hour == 9 && alarmComps.minute == 30, "Alarm time should be 09:30")
+            let legacyJSON = Data(#"[{"content":"legacy","intervalValue":5,"unit":"minute","isRepeating":false,"nextFireDate":1700000000}]"#.utf8)
+            let decodedLegacy = try? JSONDecoder().decode([TimerTask].self, from: legacyJSON)
+            precondition(decodedLegacy?.first?.scheduleMode == .interval && decodedLegacy?.first?.isEnabled == true, "Legacy tasks.json must decode cleanly")
+
             // Verify task update preserves fire date on content-only edit and reschedules on interval change
             MainActor.assumeIsolated {
                 let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("tasktimer-selftest-\(UUID().uuidString).json")
@@ -274,13 +281,40 @@ struct TaskTimerEntry {
                 let s = TimerStore(storageURL: tmpURL)
                 s.addTask(content: "old", value: 10, unit: .minute, repeating: false, shell: "", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
                 let orig = s.tasks[0]
-                s.updateTask(id: orig.id, content: "renamed", value: 10, unit: .minute, repeating: true, shell: "echo ok", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
-                precondition(s.tasks[0].content == "renamed" && s.tasks[0].isRepeating && s.tasks[0].shellCommand == "echo ok", "Content/flags update failed")
+                s.updateTask(id: orig.id, content: "renamed", value: 10, unit: .minute, repeating: false, shell: "echo ok", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
+                precondition(s.tasks[0].content == "renamed" && !s.tasks[0].isRepeating && s.tasks[0].shellCommand == "echo ok", "Content/flags update failed")
                 precondition(s.tasks[0].nextFireDate == orig.nextFireDate, "Content-only update should keep nextFireDate")
                 s.updateTask(id: orig.id, content: "renamed", value: 2, unit: .hour, repeating: true, shell: "echo ok", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
                 precondition(s.tasks[0].intervalValue == 2 && s.tasks[0].unit == .hour && s.tasks[0].nextFireDate > orig.nextFireDate, "Schedule update should recalculate nextFireDate")
+
+                // Verify one-shot alarm + disable/re-enable keeps task and reschedules if past
+                let target = Date().addingTimeInterval(3600)
+                s.addTask(content: "站会", scheduleMode: .alarm, value: 1, unit: .day, repeating: false, alarmMinuteOfDay: 9 * 60 + 30, alarmDate: target, shell: "", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
+                let alarmId = s.tasks[0].id
+                precondition(s.tasks[0].scheduleMode == .alarm && s.tasks[0].nextFireDate == target, "One-shot alarm should use exact target date")
+                s.setTaskEnabled(alarmId, false)
+                precondition(!s.tasks[0].isEnabled && s.tasks.count == 2, "Disabling task must keep it in list")
+                s.tasks[0].nextFireDate = Date().addingTimeInterval(-60)
+                s.tasks[0].alarmDate = Date().addingTimeInterval(-60)
+                s.setTaskEnabled(alarmId, true)
+                precondition(s.tasks[0].isEnabled && s.tasks[0].nextFireDate > Date(), "Re-enabling expired alarm should roll forward to next occurrence")
+
+                // Verify overdue skip (> 5 min): repeating rolls forward without ringing, one-shot disables without ringing
+                let testNow = Date()
+                precondition(!TimerStore.isOverdueToSkip(fireDate: testNow.addingTimeInterval(-10), now: testNow), "10s late task should still ring")
+                precondition(TimerStore.isOverdueToSkip(fireDate: testNow.addingTimeInterval(-600), now: testNow), "10m late task should be skipped")
+                s.addTask(content: "早会", scheduleMode: .alarm, value: 1, unit: .day, repeating: true, alarmMinuteOfDay: 9 * 60, alarmDate: nil, shell: "", dayRule: .everyday, limitTimeWindow: false, windowStartMinute: 540, windowEndMinute: 1080)
+                s.tasks[0].nextFireDate = testNow.addingTimeInterval(-600)
+                if let oneShotIdx = s.tasks.firstIndex(where: { $0.id == alarmId }) {
+                    s.tasks[oneShotIdx].nextFireDate = testNow.addingTimeInterval(-600)
+                }
+                s.tick(at: testNow)
+                precondition(s.activeAlert == nil, "Overdue tasks must not ring")
+                precondition(s.tasks[0].isEnabled && s.tasks[0].nextFireDate > testNow, "Overdue repeating alarm should advance to next occurrence")
+                let oneShotAfter = s.tasks.first(where: { $0.id == alarmId })!
+                precondition(!oneShotAfter.isEnabled, "Overdue one-shot alarm should disable silently")
             }
-            print("SELF-TEST OK | units=6 | holidays+overnight+update verified | countdown=\(fmt)")
+            print("SELF-TEST OK | units=6 | holidays+overnight+alarm+toggle+overdue+update verified | countdown=\(fmt)")
             return
         }
         MainActor.assumeIsolated {

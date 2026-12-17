@@ -30,6 +30,20 @@ enum IntervalUnit: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TaskScheduleMode: String, Codable, CaseIterable, Identifiable {
+    case interval = "interval"
+    case alarm = "alarm"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .interval: return "倒计时"
+        case .alarm:    return "闹钟"
+        }
+    }
+}
+
 enum DayRule: String, Codable, CaseIterable, Identifiable {
     case everyday = "everyday"
     case weekdays = "weekdays"
@@ -134,14 +148,34 @@ enum ScheduleValidator {
         }
         return candidate
     }
+
+    /// Returns the earliest allowed date strictly after `base` matching `minuteOfDay` (HH:mm:00).
+    static func nextAlarmDate(after base: Date, minuteOfDay: Int, rule: DayRule, cal: Calendar = .current) -> Date {
+        let clamped = min(max(minuteOfDay, 0), 23 * 60 + 59)
+        let hour = clamped / 60
+        let minute = clamped % 60
+        let startOfToday = cal.startOfDay(for: base)
+        for offset in 0..<370 {
+            guard let day = cal.date(byAdding: .day, value: offset, to: startOfToday) else { break }
+            guard isDayAllowed(day, rule: rule, cal: cal) else { continue }
+            if let candidate = cal.date(bySettingHour: hour, minute: minute, second: 0, of: day),
+               candidate > base {
+                return candidate
+            }
+        }
+        return base.addingTimeInterval(86400)
+    }
 }
 
 struct TimerTask: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
     var content: String
+    var scheduleMode: TaskScheduleMode = .interval
     var intervalValue: Int
     var unit: IntervalUnit
     var isRepeating: Bool
+    var alarmMinuteOfDay: Int = 9 * 60    // 09:00
+    var alarmDate: Date? = nil            // One-shot alarm target date+time
     var shellCommand: String = ""
     var dayRule: DayRule = .everyday
     var limitTimeWindow: Bool = false
@@ -152,11 +186,114 @@ struct TimerTask: Codable, Identifiable, Equatable {
     var lastShellOutput: String? = nil
     var lastShellExitCode: Int32? = nil
 
+    enum CodingKeys: String, CodingKey {
+        case id, content, scheduleMode, intervalValue, unit, isRepeating
+        case alarmMinuteOfDay, alarmDate, shellCommand, dayRule
+        case limitTimeWindow, windowStartMinute, windowEndMinute
+        case nextFireDate, isEnabled, lastShellOutput, lastShellExitCode
+    }
+
+    init(
+        id: UUID = UUID(),
+        content: String,
+        scheduleMode: TaskScheduleMode = .interval,
+        intervalValue: Int = 5,
+        unit: IntervalUnit = .minute,
+        isRepeating: Bool,
+        alarmMinuteOfDay: Int = 9 * 60,
+        alarmDate: Date? = nil,
+        shellCommand: String = "",
+        dayRule: DayRule = .everyday,
+        limitTimeWindow: Bool = false,
+        windowStartMinute: Int = 9 * 60,
+        windowEndMinute: Int = 18 * 60,
+        nextFireDate: Date,
+        isEnabled: Bool = true,
+        lastShellOutput: String? = nil,
+        lastShellExitCode: Int32? = nil
+    ) {
+        self.id = id
+        self.content = content
+        self.scheduleMode = scheduleMode
+        self.intervalValue = intervalValue
+        self.unit = unit
+        self.isRepeating = isRepeating
+        self.alarmMinuteOfDay = alarmMinuteOfDay
+        self.alarmDate = alarmDate
+        self.shellCommand = shellCommand
+        self.dayRule = dayRule
+        self.limitTimeWindow = limitTimeWindow
+        self.windowStartMinute = windowStartMinute
+        self.windowEndMinute = windowEndMinute
+        self.nextFireDate = nextFireDate
+        self.isEnabled = isEnabled
+        self.lastShellOutput = lastShellOutput
+        self.lastShellExitCode = lastShellExitCode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        content = try c.decode(String.self, forKey: .content)
+        scheduleMode = try c.decodeIfPresent(TaskScheduleMode.self, forKey: .scheduleMode) ?? .interval
+        intervalValue = try c.decodeIfPresent(Int.self, forKey: .intervalValue) ?? 5
+        unit = try c.decodeIfPresent(IntervalUnit.self, forKey: .unit) ?? .minute
+        isRepeating = try c.decodeIfPresent(Bool.self, forKey: .isRepeating) ?? false
+        alarmMinuteOfDay = try c.decodeIfPresent(Int.self, forKey: .alarmMinuteOfDay) ?? 9 * 60
+        alarmDate = try c.decodeIfPresent(Date.self, forKey: .alarmDate)
+        shellCommand = try c.decodeIfPresent(String.self, forKey: .shellCommand) ?? ""
+        dayRule = try c.decodeIfPresent(DayRule.self, forKey: .dayRule) ?? .everyday
+        limitTimeWindow = try c.decodeIfPresent(Bool.self, forKey: .limitTimeWindow) ?? false
+        windowStartMinute = try c.decodeIfPresent(Int.self, forKey: .windowStartMinute) ?? 9 * 60
+        windowEndMinute = try c.decodeIfPresent(Int.self, forKey: .windowEndMinute) ?? 18 * 60
+        nextFireDate = try c.decode(Date.self, forKey: .nextFireDate)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        lastShellOutput = try c.decodeIfPresent(String.self, forKey: .lastShellOutput)
+        lastShellExitCode = try c.decodeIfPresent(Int32.self, forKey: .lastShellExitCode)
+    }
+
+    func computeNextFireDate(from base: Date, cal: Calendar = .current) -> Date {
+        switch scheduleMode {
+        case .interval:
+            let rawNext = unit.nextDate(from: base, value: intervalValue)
+            return ScheduleValidator.nextEligibleDate(
+                from: rawNext,
+                rule: dayRule,
+                limitWindow: limitTimeWindow,
+                startMin: windowStartMinute,
+                endMin: windowEndMinute,
+                cal: cal
+            )
+        case .alarm:
+            if isRepeating {
+                return ScheduleValidator.nextAlarmDate(after: base, minuteOfDay: alarmMinuteOfDay, rule: dayRule, cal: cal)
+            }
+            if let target = alarmDate, target > base {
+                return target
+            }
+            return ScheduleValidator.nextAlarmDate(after: base, minuteOfDay: alarmMinuteOfDay, rule: .everyday, cal: cal)
+        }
+    }
+
     var summaryInterval: String {
         "\(isRepeating ? "每" : "")\(intervalValue)\(unit.label)\(isRepeating ? "循环" : "后")"
     }
 
     var summarySchedule: String {
+        if scheduleMode == .alarm {
+            let timeStr = String(format: "%02d:%02d", alarmMinuteOfDay / 60, alarmMinuteOfDay % 60)
+            if isRepeating {
+                return "闹钟 \(timeStr) · \(dayRule.label)"
+            }
+            let target = alarmDate ?? nextFireDate
+            let cal = Calendar.current
+            let sameYear = cal.component(.year, from: target) == cal.component(.year, from: Date())
+            let c = cal.dateComponents([.year, .month, .day, .hour, .minute], from: target)
+            if sameYear {
+                return String(format: "单次 %02d-%02d %02d:%02d", c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
+            }
+            return String(format: "单次 %04d-%02d-%02d %02d:%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0)
+        }
         var parts: [String] = [summaryInterval]
         if dayRule != .everyday {
             parts.append(dayRule.label)
@@ -225,9 +362,12 @@ final class TimerStore: ObservableObject {
 
     func addTask(
         content: String,
+        scheduleMode: TaskScheduleMode = .interval,
         value: Int,
         unit: IntervalUnit,
         repeating: Bool,
+        alarmMinuteOfDay: Int = 9 * 60,
+        alarmDate: Date? = nil,
         shell: String,
         dayRule: DayRule,
         limitTimeWindow: Bool,
@@ -236,26 +376,26 @@ final class TimerStore: ObservableObject {
     ) {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let rawNext = unit.nextDate(from: Date(), value: value)
-        let eligibleNext = ScheduleValidator.nextEligibleDate(
-            from: rawNext,
-            rule: dayRule,
-            limitWindow: limitTimeWindow,
-            startMin: windowStartMinute,
-            endMin: windowEndMinute
-        )
-        let task = TimerTask(
+        let now = Date()
+        var task = TimerTask(
             content: trimmed,
+            scheduleMode: scheduleMode,
             intervalValue: max(1, value),
             unit: unit,
             isRepeating: repeating,
+            alarmMinuteOfDay: min(max(alarmMinuteOfDay, 0), 23 * 60 + 59),
+            alarmDate: (scheduleMode == .alarm && !repeating) ? alarmDate : nil,
             shellCommand: shell.trimmingCharacters(in: .whitespacesAndNewlines),
             dayRule: dayRule,
             limitTimeWindow: limitTimeWindow,
             windowStartMinute: windowStartMinute,
             windowEndMinute: windowEndMinute,
-            nextFireDate: eligibleNext
+            nextFireDate: now
         )
+        task.nextFireDate = task.computeNextFireDate(from: now)
+        if task.scheduleMode == .alarm && !task.isRepeating {
+            task.alarmDate = task.nextFireDate
+        }
         tasks.insert(task, at: 0)
         save()
     }
@@ -263,9 +403,12 @@ final class TimerStore: ObservableObject {
     func updateTask(
         id: UUID,
         content: String,
+        scheduleMode: TaskScheduleMode = .interval,
         value: Int,
         unit: IntervalUnit,
         repeating: Bool,
+        alarmMinuteOfDay: Int = 9 * 60,
+        alarmDate: Date? = nil,
         shell: String,
         dayRule: DayRule,
         limitTimeWindow: Bool,
@@ -276,51 +419,60 @@ final class TimerStore: ObservableObject {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let clampedVal = max(1, value)
+        let clampedAlarmMin = min(max(alarmMinuteOfDay, 0), 23 * 60 + 59)
+        let normalizedAlarmDate = (scheduleMode == .alarm && !repeating) ? alarmDate : nil
         let old = tasks[idx]
-        let scheduleChanged = old.intervalValue != clampedVal
+        let scheduleChanged = old.scheduleMode != scheduleMode
+            || old.intervalValue != clampedVal
             || old.unit != unit
+            || old.isRepeating != repeating
+            || old.alarmMinuteOfDay != clampedAlarmMin
+            || old.alarmDate != normalizedAlarmDate
             || old.dayRule != dayRule
             || old.limitTimeWindow != limitTimeWindow
             || old.windowStartMinute != windowStartMinute
             || old.windowEndMinute != windowEndMinute
 
         tasks[idx].content = trimmed
+        tasks[idx].scheduleMode = scheduleMode
         tasks[idx].intervalValue = clampedVal
         tasks[idx].unit = unit
         tasks[idx].isRepeating = repeating
+        tasks[idx].alarmMinuteOfDay = clampedAlarmMin
+        tasks[idx].alarmDate = normalizedAlarmDate
         tasks[idx].shellCommand = shell.trimmingCharacters(in: .whitespacesAndNewlines)
         tasks[idx].dayRule = dayRule
         tasks[idx].limitTimeWindow = limitTimeWindow
         tasks[idx].windowStartMinute = windowStartMinute
         tasks[idx].windowEndMinute = windowEndMinute
 
-        if scheduleChanged || tasks[idx].nextFireDate <= Date() {
-            let rawNext = unit.nextDate(from: Date(), value: clampedVal)
-            tasks[idx].nextFireDate = ScheduleValidator.nextEligibleDate(
-                from: rawNext,
-                rule: dayRule,
-                limitWindow: limitTimeWindow,
-                startMin: windowStartMinute,
-                endMin: windowEndMinute
-            )
+        let now = Date()
+        if scheduleChanged || tasks[idx].nextFireDate <= now {
+            tasks[idx].nextFireDate = tasks[idx].computeNextFireDate(from: now)
+            if tasks[idx].scheduleMode == .alarm && !tasks[idx].isRepeating {
+                tasks[idx].alarmDate = tasks[idx].nextFireDate
+            }
+        }
+        save()
+    }
+
+    func setTaskEnabled(_ id: UUID, _ enabled: Bool) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        guard tasks[idx].isEnabled != enabled else { return }
+        tasks[idx].isEnabled = enabled
+        let now = Date()
+        if enabled && tasks[idx].nextFireDate <= now {
+            tasks[idx].nextFireDate = tasks[idx].computeNextFireDate(from: now)
+            if tasks[idx].scheduleMode == .alarm && !tasks[idx].isRepeating {
+                tasks[idx].alarmDate = tasks[idx].nextFireDate
+            }
         }
         save()
     }
 
     func toggleTask(_ id: UUID) {
         guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
-        tasks[idx].isEnabled.toggle()
-        if tasks[idx].isEnabled && tasks[idx].nextFireDate <= Date() {
-            let rawNext = tasks[idx].unit.nextDate(from: Date(), value: tasks[idx].intervalValue)
-            tasks[idx].nextFireDate = ScheduleValidator.nextEligibleDate(
-                from: rawNext,
-                rule: tasks[idx].dayRule,
-                limitWindow: tasks[idx].limitTimeWindow,
-                startMin: tasks[idx].windowStartMinute,
-                endMin: tasks[idx].windowEndMinute
-            )
-        }
-        save()
+        setTaskEnabled(id, !tasks[idx].isEnabled)
     }
 
     func deleteTask(_ id: UUID) {
@@ -358,40 +510,52 @@ final class TimerStore: ObservableObject {
         save()
     }
 
-    private func tick() {
-        now = Date()
+    // Skip stale reminders (e.g. after Mac sleep/restart) instead of ringing late.
+    static let overdueSkipThreshold: TimeInterval = 5 * 60
+
+    static func isOverdueToSkip(fireDate: Date, now: Date) -> Bool {
+        now.timeIntervalSince(fireDate) > overdueSkipThreshold
+    }
+
+    func tick(at current: Date = Date()) {
+        now = current
         guard activeAlert == nil else { return }
+        var changed = false
         for idx in tasks.indices where tasks[idx].isEnabled && tasks[idx].nextFireDate <= now {
             let t = tasks[idx]
+            if Self.isOverdueToSkip(fireDate: t.nextFireDate, now: now) {
+                if t.isRepeating {
+                    tasks[idx].nextFireDate = t.computeNextFireDate(from: now)
+                } else {
+                    tasks[idx].isEnabled = false
+                }
+                changed = true
+                continue
+            }
             // Guard: if current time is outside allowed day/window (e.g. Mac woke from sleep), reschedule silently
-            if !ScheduleValidator.isDateEligible(now, rule: t.dayRule, limitWindow: t.limitTimeWindow, startMin: t.windowStartMinute, endMin: t.windowEndMinute) {
-                let rawNext = t.isRepeating ? t.unit.nextDate(from: now, value: t.intervalValue) : now
-                tasks[idx].nextFireDate = ScheduleValidator.nextEligibleDate(
-                    from: rawNext,
-                    rule: t.dayRule,
-                    limitWindow: t.limitTimeWindow,
-                    startMin: t.windowStartMinute,
-                    endMin: t.windowEndMinute
-                )
-                save()
+            let eligibleNow: Bool = {
+                switch t.scheduleMode {
+                case .interval:
+                    return ScheduleValidator.isDateEligible(now, rule: t.dayRule, limitWindow: t.limitTimeWindow, startMin: t.windowStartMinute, endMin: t.windowEndMinute)
+                case .alarm:
+                    return !t.isRepeating || ScheduleValidator.isDayAllowed(now, rule: t.dayRule)
+                }
+            }()
+            if !eligibleNow {
+                tasks[idx].nextFireDate = t.computeNextFireDate(from: now)
+                changed = true
                 continue
             }
             fireTask(at: idx)
-            break
+            return
         }
+        if changed { save() }
     }
 
     private func fireTask(at idx: Int) {
         let task = tasks[idx]
         if task.isRepeating {
-            let rawNext = task.unit.nextDate(from: now, value: task.intervalValue)
-            tasks[idx].nextFireDate = ScheduleValidator.nextEligibleDate(
-                from: rawNext,
-                rule: task.dayRule,
-                limitWindow: task.limitTimeWindow,
-                startMin: task.windowStartMinute,
-                endMin: task.windowEndMinute
-            )
+            tasks[idx].nextFireDate = task.computeNextFireDate(from: now)
         } else {
             tasks[idx].isEnabled = false
         }
