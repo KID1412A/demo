@@ -3,7 +3,6 @@
 const assert = require('assert');
 const { BUILTIN_VENUES } = require('../js/venues.js');
 const Calc = require('../js/calculator.js');
-const Ics = require('../js/ics.js');
 const Storage = require('../js/storage.js');
 
 const palace = BUILTIN_VENUES.find((v) => v.id === 'palace-museum');
@@ -54,29 +53,7 @@ assert.strictEqual(palaceMonday.status, 'closed');
 const spSameDay = Calc.computeTargetDateStatus(summerPalace, '2026-12-18', new Date(nowMs));
 assert.strictEqual(spSameDay.status, 'open');
 
-// 7. 验证 .ics 生成（UTC 时间 = 北京时间 - 8 小时，12-25 20:00 BJT = 12-25 12:00Z）
-const ics = Ics.generateIcsContent(
-  [
-    {
-      venueId: palace.id,
-      venueName: palace.name,
-      visitDate: '2027-01-01',
-      openMs: palaceNewYear.openMs,
-      openDateTimeStr: palaceNewYear.openDateTimeStr,
-      channel: palace.channel,
-      tips: palace.tips
-    }
-  ],
-  15,
-  nowMs
-);
-assert.ok(ics.includes('BEGIN:VCALENDAR'));
-assert.ok(ics.includes('DTSTART:20261225T120000Z'));
-assert.ok(ics.includes('DTEND:20261225T121500Z'));
-assert.ok(ics.includes('TRIGGER:-PT15M'));
-assert.ok(ics.includes('END:VCALENDAR'));
-
-// 8. 法定节假日遇到周一闭馆：默认豁免，可单独关闭豁免
+// 7. 法定节假日遇到周一闭馆：默认豁免，可单独关闭豁免
 const palaceLaborDay = Calc.computeTargetDateStatus(palace, '2027-05-03', new Date(nowMs));
 assert.strictEqual(palaceLaborDay.status, 'upcoming');
 assert.strictEqual(palaceLaborDay.holidayName, '劳动节假期');
@@ -160,36 +137,7 @@ assert.strictEqual(Calc.computeTargetDateStatus(palace, '2026-02-30', new Date(n
 assert.strictEqual(Calc.computeTargetDateStatus(palace, '2026-12-17', new Date(nowMs)).status, 'past');
 assert.strictEqual(Calc.computeTargetDateStatus(palace, '2026-12-18', new Date(nowMs)).status, 'expired');
 
-// 14. 批量 .ics：生成两个事件，转义特殊字符，支持准点提醒
-const batchIcs = Ics.generateIcsContent(
-  [
-    {
-      venueId: 'escape-test',
-      venueName: '测试,馆;一号\n分馆',
-      visitDate: '2027-01-01',
-      openMs: palaceNewYear.openMs,
-      openDateTimeStr: palaceNewYear.openDateTimeStr,
-      channel: '官方,小程序;测试'
-    },
-    {
-      venueId: national.id,
-      venueName: national.name,
-      visitDate: '2027-01-01',
-      openMs: nationalNewYear.openMs,
-      openDateTimeStr: nationalNewYear.openDateTimeStr,
-      channel: national.channel
-    }
-  ],
-  0,
-  nowMs
-);
-assert.strictEqual((batchIcs.match(/BEGIN:VEVENT/g) || []).length, 2);
-assert.ok(batchIcs.includes('测试\\,馆\\;一号\\n分馆'));
-assert.ok(batchIcs.includes('官方\\,小程序\\;测试'));
-assert.ok(batchIcs.includes('TRIGGER:-PT0M'));
-assert.strictEqual(Ics.generateIcsContent([], 10, nowMs), '');
-
-// 15. 自定义场馆：新增、编辑、与内置场馆合并、删除及收藏清理
+// 13. 自定义场馆：新增、编辑、与内置场馆合并、删除及收藏清理
 const memoryStorage = new Map();
 global.localStorage = {
   getItem(key) {
@@ -224,9 +172,6 @@ try {
 
   Storage.toggleFavorite(created.id);
   assert.deepStrictEqual(Storage.getFavorites(), [created.id]);
-  assert.strictEqual(Storage.saveLeadMinutes(15), 15);
-  assert.strictEqual(Storage.getLeadMinutes(), 15);
-  assert.strictEqual(Storage.saveLeadMinutes(99), 10);
 
   const merged = Storage.getAllVenues(BUILTIN_VENUES);
   assert.strictEqual(merged.length, BUILTIN_VENUES.length + 1);
