@@ -3,7 +3,6 @@
 
   const { BUILTIN_VENUES, CATEGORY_META } = window.BookingVenues;
   const Calc = window.BookingCalculator;
-  const Ics = window.BookingIcs;
   const Storage = window.BookingStorage;
 
   const state = {
@@ -12,20 +11,14 @@
     category: 'all', // 'all' | 'favorites' | 'museum' | 'park' | 'attraction'
     query: '',
     favorites: new Set(Storage.getFavorites()),
-    leadMinutes: Storage.getLeadMinutes(),
-    batchMode: false,
-    selectedMap: new Map(), // venueId -> reminderItem
-    modalMode: 'settings', // 'settings' | 'single'
-    pendingItem: null,
-    tempLeadMinutes: Storage.getLeadMinutes()
+    serverConnected: false,
+    serverVenues: null,
+    syncing: false,
+    lastDiscoverVerified: false
   };
 
   const els = {
-    wechatBanner: document.getElementById('wechat-banner'),
-    wechatBannerClose: document.getElementById('wechat-banner-close'),
     clock: document.getElementById('beijing-clock'),
-    leadTimeLabel: document.getElementById('lead-time-label'),
-    btnReminderSettings: document.getElementById('btn-reminder-settings'),
     tabToday: document.getElementById('tab-today'),
     tabTarget: document.getElementById('tab-target'),
     targetPanel: document.getElementById('target-date-panel'),
@@ -33,22 +26,9 @@
     quickDates: document.getElementById('quick-dates'),
     searchInput: document.getElementById('search-input'),
     searchClear: document.getElementById('search-clear'),
-    btnBatchMode: document.getElementById('btn-batch-mode'),
     filterChips: document.getElementById('filter-chips'),
     summaryBar: document.getElementById('summary-bar'),
     venueList: document.getElementById('venue-list'),
-    batchBar: document.getElementById('batch-bar'),
-    batchCount: document.getElementById('batch-count'),
-    batchSelectAll: document.getElementById('batch-select-all'),
-    batchClear: document.getElementById('batch-clear'),
-    batchExportBtn: document.getElementById('batch-export-btn'),
-    modal: document.getElementById('reminder-modal'),
-    modalTitle: document.getElementById('modal-title'),
-    modalPreview: document.getElementById('modal-event-preview'),
-    modalClose: document.getElementById('modal-close'),
-    modalCancel: document.getElementById('modal-cancel'),
-    modalConfirm: document.getElementById('modal-confirm'),
-    leadOptions: document.getElementById('lead-options'),
     toast: document.getElementById('toast'),
     btnAddVenue: document.getElementById('btn-add-venue'),
     venueModal: document.getElementById('venue-modal'),
@@ -77,7 +57,12 @@
     venueTips: document.getElementById('venue-tips'),
     venueFormError: document.getElementById('venue-form-error'),
     venueDeleteBtn: document.getElementById('venue-delete-btn'),
-    venueFormCancel: document.getElementById('venue-form-cancel')
+    venueFormCancel: document.getElementById('venue-form-cancel'),
+    btnSyncManual: document.getElementById('btn-sync-manual'),
+    syncStatusBar: document.getElementById('sync-status-bar'),
+    venueSourceUrl: document.getElementById('venue-source-url'),
+    btnDiscoverVenue: document.getElementById('btn-discover-venue'),
+    discoverFeedback: document.getElementById('discover-feedback')
   };
 
   let toastTimer = null;
@@ -100,19 +85,73 @@
     }, 2600);
   }
 
-  function formatLeadLabel(minutes) {
-    return minutes === 0 ? '准点提醒' : `提前${minutes}分`;
-  }
-
   function getVenues() {
+    if (state.serverConnected && Array.isArray(state.serverVenues)) {
+      return state.serverVenues;
+    }
     return Storage.getAllVenues(BUILTIN_VENUES);
   }
 
-  function detectWeChat() {
-    const ua = navigator.userAgent || '';
-    if (/MicroMessenger/i.test(ua)) {
-      els.wechatBanner.hidden = false;
+  function setSyncStatus(text, tone) {
+    if (!els.syncStatusBar) return;
+    if (!text) {
+      els.syncStatusBar.hidden = true;
+      els.syncStatusBar.textContent = '';
+      els.syncStatusBar.className = 'sync-status-bar';
+      return;
     }
+    els.syncStatusBar.hidden = false;
+    els.syncStatusBar.textContent = text;
+    els.syncStatusBar.className = 'sync-status-bar' + (tone ? ` sync-status-bar--${tone}` : '');
+  }
+
+  function setDiscoverFeedback(text, tone) {
+    if (!els.discoverFeedback) return;
+    if (!text) {
+      els.discoverFeedback.hidden = true;
+      els.discoverFeedback.textContent = '';
+      els.discoverFeedback.className = 'discover-feedback';
+      return;
+    }
+    els.discoverFeedback.hidden = false;
+    els.discoverFeedback.textContent = text;
+    els.discoverFeedback.className = 'discover-feedback' + (tone ? ` discover-feedback--${tone}` : '');
+  }
+
+  async function apiRequest(path, options) {
+    const res = await fetch(path, Object.assign({
+      headers: { 'content-type': 'application/json' }
+    }, options || {}));
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_e) {
+      data = {};
+    }
+    return { status: res.status, ok: res.ok, data };
+  }
+
+  function formatVerificationMeta(venue) {
+    const status = venue.verificationStatus || (venue.isCustom ? 'manual' : 'unverified');
+    if (status === 'verified') {
+      return {
+        badgeClass: 'verify-badge verify-badge--verified',
+        badgeText: '已核验',
+        footerText: venue.lastVerified ? `已核验 · ${venue.lastVerified}` : '已核验'
+      };
+    }
+    if (status === 'manual') {
+      return {
+        badgeClass: 'verify-badge verify-badge--manual',
+        badgeText: '手动录入',
+        footerText: venue.lastVerified ? `手动更新 · ${venue.lastVerified}` : '手动维护'
+      };
+    }
+    return {
+      badgeClass: 'verify-badge verify-badge--unverified',
+      badgeText: '规则待核验',
+      footerText: '规则待核验（请以官方渠道为准）'
+    };
   }
 
   function getDefaultTargetDate(now) {
@@ -192,33 +231,10 @@
       const isFav = state.favorites.has(venue.id);
       if (state.mode === 'today') {
         const summary = Calc.computeTodaySummary(venue, now);
-        const reminderItem = summary.nextRelease
-          ? {
-              venueId: venue.id,
-              venueName: venue.name,
-              visitDate: summary.nextRelease.visitDate,
-              openMs: summary.nextRelease.openMs,
-              openDateTimeStr: summary.nextRelease.openDateTimeStr,
-              channel: venue.channel,
-              tips: venue.tips
-            }
-          : null;
-        return { venue, isFav, summary, reminderItem };
+        return { venue, isFav, summary };
       } else {
         const target = Calc.computeTargetDateStatus(venue, state.targetDate, now);
-        const reminderItem =
-          target.status === 'upcoming'
-            ? {
-                venueId: venue.id,
-                venueName: venue.name,
-                visitDate: target.visitDate,
-                openMs: target.openMs,
-                openDateTimeStr: target.openDateTimeStr,
-                channel: venue.channel,
-                tips: venue.tips
-              }
-            : null;
-        return { venue, isFav, target, reminderItem };
+        return { venue, isFav, target };
       }
     });
 
@@ -247,23 +263,12 @@
       : '<svg class="icon icon--md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>';
   }
 
-  function bellSvg() {
-    return '<svg class="icon icon--xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
-  }
-
   function renderCard(row) {
-    const { venue, isFav, reminderItem } = row;
+    const { venue, isFav } = row;
     const catLabel = (CATEGORY_META[venue.category] && CATEGORY_META[venue.category].label) || venue.category;
-    const canRemind = Boolean(reminderItem);
-    const isChecked = state.batchMode && canRemind && state.selectedMap.has(venue.id);
     const customBadge = venue.isCustom
       ? '<span class="venue-card__tag custom-badge">自定义</span>'
       : '';
-
-    const checkboxHtml =
-      state.batchMode && canRemind
-        ? `<input type="checkbox" class="venue-card__checkbox" data-batch-id="${escapeHtml(venue.id)}" ${isChecked ? 'checked' : ''} aria-label="选择 ${escapeHtml(venue.name)} 导出日历" />`
-        : '';
 
     let bodyHtml = '';
     if (state.mode === 'today') {
@@ -325,27 +330,27 @@
       `;
     }
 
-    const actionHtml = state.batchMode
-      ? canRemind
-        ? `<button type="button" class="btn btn--sm ${isChecked ? 'btn--primary-soft' : 'btn--ghost'}" data-toggle-batch="${escapeHtml(venue.id)}">${isChecked ? '已加入批量' : '加入批量'}</button>`
-        : `<span class="venue-card__rule">无需设开抢提醒</span>`
-      : canRemind
-        ? `<button type="button" class="btn btn--sm btn--accent" data-remind-id="${escapeHtml(venue.id)}">${bellSvg()}<span>设日历提醒</span></button>`
-        : `<span class="venue-card__rule">${state.mode === 'target' && row.target.status === 'open' ? '当前已开放' : '暂无待放票'}</span>`;
-
-    const manageHtml = venue.isCustom
+    const canEdit = Boolean(venue.isCustom || state.serverConnected);
+    const manageHtml = canEdit
       ? `<button type="button" class="venue-manage-btn" data-edit-venue="${escapeHtml(venue.id)}">编辑</button>`
+      : '';
+    const verifyMeta = formatVerificationMeta(venue);
+    const sourceHtml = venue.sourceUrl
+      ? `<div><strong>官方来源：</strong><a class="source-link" href="${escapeHtml(venue.sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(venue.sourceUrl)}</a></div>`
+      : '';
+    const syncWarnHtml = venue.lastSyncStatus === 'failed'
+      ? `<div class="sync-stale-note">上次自动获取失败，以下信息可能已过期（请以官方渠道为准）</div>`
       : '';
 
     return `
-      <article class="venue-card${isChecked ? ' is-selected' : ''}" data-venue-id="${escapeHtml(venue.id)}">
+      <article class="venue-card" data-venue-id="${escapeHtml(venue.id)}">
         <div class="venue-card__head">
           <div class="venue-card__title-wrap">
-            ${checkboxHtml}
             <div>
               <h2 class="venue-card__name">${escapeHtml(venue.name)}</h2>
               <div class="venue-card__tags">
                 <span class="venue-card__tag">${escapeHtml(catLabel)}</span>
+                <span class="${verifyMeta.badgeClass}">${escapeHtml(verifyMeta.badgeText)}</span>
                 ${customBadge}
                 <span>${escapeHtml(venue.district)}</span>
               </div>
@@ -361,34 +366,24 @@
           <div class="venue-card__meta">
             <div><strong>预约渠道：</strong>${escapeHtml(venue.channel)}</div>
             <div><strong>放票规则：</strong>${escapeHtml(venue.ruleSummary)}</div>
+            ${sourceHtml}
             ${venue.tips ? `<div><strong>提示：</strong>${escapeHtml(venue.tips)}</div>` : ''}
+            ${syncWarnHtml}
           </div>
         </div>
 
         <div class="venue-card__footer">
-          <span class="venue-card__rule">${venue.isCustom ? '更新' : '核对'}：${escapeHtml(venue.lastVerified || '-')}</span>
-          ${manageHtml}${actionHtml}
+          <span class="venue-card__rule">${escapeHtml(verifyMeta.footerText)}</span>
+          ${manageHtml}
         </div>
       </article>
     `;
-  }
-
-  let lastRenderedRows = [];
-
-  function syncBatchBar() {
-    document.body.classList.toggle('has-batch-bar', state.batchMode);
-    els.batchBar.hidden = !state.batchMode;
-    els.btnBatchMode.setAttribute('aria-pressed', String(state.batchMode));
-    const count = state.selectedMap.size;
-    els.batchCount.textContent = String(count);
-    els.batchExportBtn.disabled = count === 0;
   }
 
   function render() {
     const now = new Date();
     const p = Calc.getBeijingParts(now);
     els.clock.textContent = `北京时间 ${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
-    els.leadTimeLabel.textContent = formatLeadLabel(state.leadMinutes);
 
     els.tabToday.classList.toggle('is-active', state.mode === 'today');
     els.tabToday.setAttribute('aria-selected', String(state.mode === 'today'));
@@ -403,7 +398,6 @@
     }
 
     const { allVenues, rows } = filterAndSortRows(now);
-    lastRenderedRows = rows;
     renderFilterChips(allVenues);
 
     if (state.mode === 'today') {
@@ -427,64 +421,18 @@
     } else {
       els.venueList.innerHTML = rows.map(renderCard).join('');
     }
-
-    syncBatchBar();
-  }
-
-  function openModal(mode, reminderItem) {
-    state.modalMode = mode;
-    state.pendingItem = reminderItem || null;
-    state.tempLeadMinutes = state.leadMinutes;
-
-    if (mode === 'single' && reminderItem) {
-      els.modalTitle.textContent = '导出手机日历提醒';
-      els.modalPreview.hidden = false;
-      els.modalPreview.innerHTML = `
-        <strong>${escapeHtml(reminderItem.venueName)}</strong>
-        <div>目标参观日：${escapeHtml(Calc.formatFullDateWithWeekday(reminderItem.visitDate))}</div>
-        <div>放票时间：${escapeHtml(reminderItem.openDateTimeStr)}（北京时间）</div>
-        <div>预约渠道：${escapeHtml(reminderItem.channel)}</div>
-      `;
-      els.modalConfirm.textContent = '确认导出 .ics 日历';
-    } else {
-      els.modalTitle.textContent = '默认日历提醒设置';
-      els.modalPreview.hidden = true;
-      els.modalConfirm.textContent = '保存偏好';
-    }
-
-    updateLeadChips();
-    els.modal.hidden = false;
-  }
-
-  function closeModal() {
-    els.modal.hidden = true;
-    state.pendingItem = null;
-  }
-
-  function updateLeadChips() {
-    const buttons = els.leadOptions.querySelectorAll('.lead-chip');
-    buttons.forEach((btn) => {
-      const val = Number(btn.getAttribute('data-lead'));
-      btn.setAttribute('aria-checked', String(val === state.tempLeadMinutes));
-    });
   }
 
   function bindEvents() {
-    els.wechatBannerClose.addEventListener('click', () => {
-      els.wechatBanner.hidden = true;
-    });
-
     els.tabToday.addEventListener('click', () => {
       if (state.mode === 'today') return;
       state.mode = 'today';
-      state.selectedMap.clear();
       render();
     });
 
     els.tabTarget.addEventListener('click', () => {
       if (state.mode === 'target') return;
       state.mode = 'target';
-      state.selectedMap.clear();
       render();
     });
 
@@ -492,7 +440,6 @@
       const val = e.target.value;
       if (Calc.parseDateStr(val)) {
         state.targetDate = val;
-        state.selectedMap.clear();
         render();
       }
     });
@@ -503,7 +450,6 @@
       const d = btn.getAttribute('data-date');
       if (d) {
         state.targetDate = d;
-        state.selectedMap.clear();
         render();
       }
     });
@@ -527,19 +473,9 @@
       render();
     });
 
-    els.btnBatchMode.addEventListener('click', () => {
-      state.batchMode = !state.batchMode;
-      if (!state.batchMode) {
-        state.selectedMap.clear();
-      }
-      render();
-    });
-
-    els.btnReminderSettings.addEventListener('click', () => {
-      openModal('settings', null);
-    });
-
     els.btnAddVenue.addEventListener('click', () => openVenueModal(null));
+    els.btnSyncManual.addEventListener('click', handleManualSync);
+    els.btnDiscoverVenue.addEventListener('click', handleDiscoverVenue);
     els.venueModalClose.addEventListener('click', closeVenueModal);
     els.venueFormCancel.addEventListener('click', closeVenueModal);
     els.venueModal.addEventListener('click', (e) => {
@@ -573,89 +509,12 @@
       const editVenueBtn = e.target.closest('[data-edit-venue]');
       if (editVenueBtn) {
         const id = editVenueBtn.getAttribute('data-edit-venue');
-        const venue = getVenues().find((item) => item.id === id && item.isCustom);
+        const venue = getVenues().find((item) => item.id === id && (item.isCustom || state.serverConnected));
         if (venue) openVenueModal(venue);
-        return;
       }
-
-      const remindBtn = e.target.closest('[data-remind-id]');
-      if (remindBtn) {
-        const id = remindBtn.getAttribute('data-remind-id');
-        const row = lastRenderedRows.find((r) => r.venue.id === id);
-        if (row && row.reminderItem) {
-          openModal('single', row.reminderItem);
-        }
-        return;
-      }
-
-      const toggleBatchBtn = e.target.closest('[data-toggle-batch]');
-      if (toggleBatchBtn) {
-        const id = toggleBatchBtn.getAttribute('data-toggle-batch');
-        toggleBatchSelection(id);
-      }
-    });
-
-    els.venueList.addEventListener('change', (e) => {
-      const cb = e.target.closest('[data-batch-id]');
-      if (!cb) return;
-      toggleBatchSelection(cb.getAttribute('data-batch-id'));
-    });
-
-    els.batchSelectAll.addEventListener('click', () => {
-      lastRenderedRows.forEach((row) => {
-        if (row.reminderItem) {
-          state.selectedMap.set(row.venue.id, row.reminderItem);
-        }
-      });
-      render();
-    });
-
-    els.batchClear.addEventListener('click', () => {
-      state.selectedMap.clear();
-      render();
-    });
-
-    els.batchExportBtn.addEventListener('click', () => {
-      const items = Array.from(state.selectedMap.values());
-      if (items.length === 0) return;
-      const content = Ics.generateIcsContent(items, state.leadMinutes, Date.now());
-      const filename = `北京预约批量提醒-${items.length}个场馆.ics`;
-      Ics.downloadIcsFile(content, filename);
-      showToast(`已导出 ${items.length} 条日历提醒（${formatLeadLabel(state.leadMinutes)}）`);
-    });
-
-    els.leadOptions.addEventListener('click', (e) => {
-      const btn = e.target.closest('.lead-chip');
-      if (!btn) return;
-      state.tempLeadMinutes = Number(btn.getAttribute('data-lead'));
-      updateLeadChips();
-    });
-
-    els.modalClose.addEventListener('click', closeModal);
-    els.modalCancel.addEventListener('click', closeModal);
-    els.modal.addEventListener('click', (e) => {
-      if (e.target === els.modal) closeModal();
-    });
-
-    els.modalConfirm.addEventListener('click', () => {
-      state.leadMinutes = Storage.saveLeadMinutes(state.tempLeadMinutes);
-      if (state.modalMode === 'single' && state.pendingItem) {
-        const item = state.pendingItem;
-        const content = Ics.generateIcsContent([item], state.leadMinutes, Date.now());
-        const filename = `${item.venueName}-${item.visitDate}-放票提醒.ics`;
-        Ics.downloadIcsFile(content, filename);
-        showToast(`已导出「${item.venueName}」日历提醒（${formatLeadLabel(state.leadMinutes)}）`);
-      } else {
-        showToast(`默认提醒已设为「${formatLeadLabel(state.leadMinutes)}」`);
-      }
-      closeModal();
-      render();
     });
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !els.modal.hidden) {
-        closeModal();
-      }
       if (e.key === 'Escape' && !els.venueModal.hidden) {
         closeVenueModal();
       }
@@ -665,6 +524,7 @@
   function openVenueModal(venue) {
     const isEdit = Boolean(venue);
     const rule = venue && venue.rule ? venue.rule : {};
+    state.lastDiscoverVerified = false;
 
     els.venueForm.reset();
     els.venueEditId.value = isEdit ? venue.id : '';
@@ -672,6 +532,7 @@
     els.venueCategory.value = isEdit ? venue.category : 'museum';
     els.venueDistrict.value = isEdit ? venue.district || '' : '';
     els.venueChannel.value = isEdit ? venue.channel || '' : '';
+    els.venueSourceUrl.value = isEdit ? venue.sourceUrl || '' : '';
     els.venueRuleType.value = rule.type || 'rolling_days';
     els.venueAdvanceDays.value = String(rule.advanceDays != null ? rule.advanceDays : 7);
     els.venueWeeksAhead.value = String(rule.weeksAhead || 1);
@@ -693,9 +554,12 @@
       checkbox.checked = closedWeekdays.includes(Number(checkbox.value));
     });
 
-    els.venueModalTitle.textContent = isEdit ? '编辑自定义场馆' : '添加自定义场馆';
-    els.venueDeleteBtn.hidden = !isEdit;
+    els.venueModalTitle.textContent = isEdit
+      ? (venue.isBuiltin ? '编辑场馆信息' : '编辑自定义场馆')
+      : '添加自定义场馆';
+    els.venueDeleteBtn.hidden = !isEdit || Boolean(venue && venue.isBuiltin);
     setVenueFormError('');
+    setDiscoverFeedback('', '');
     updateVenueFormVisibility();
     els.venueModal.hidden = false;
     setTimeout(() => els.venueName.focus(), 0);
@@ -704,6 +568,101 @@
   function closeVenueModal() {
     els.venueModal.hidden = true;
     setVenueFormError('');
+    setDiscoverFeedback('', '');
+  }
+
+  async function handleDiscoverVenue() {
+    const name = els.venueName.value.trim();
+    const sourceUrl = els.venueSourceUrl.value.trim();
+    if (!name) {
+      setDiscoverFeedback('请先填写场馆名称，再尝试自动获取。', 'warn');
+      els.venueName.focus();
+      return;
+    }
+    if (!state.serverConnected) {
+      setDiscoverFeedback(`当前为纯静态模式，未连接本地服务端。当前无法自动获取${name}的预约信息，请手动添加`, 'warn');
+      return;
+    }
+
+    els.btnDiscoverVenue.disabled = true;
+    setDiscoverFeedback('正在抓取官方公开页面，请稍候…', '');
+    try {
+      const res = await apiRequest('/api/venues/discover', {
+        method: 'POST',
+        body: JSON.stringify({ name, sourceUrl })
+      });
+      const data = res.data || {};
+      if (data.ok && data.rule) {
+        state.lastDiscoverVerified = true;
+        els.venueRuleType.value = data.rule.type || 'rolling_days';
+        if (data.rule.advanceDays != null) els.venueAdvanceDays.value = String(data.rule.advanceDays);
+        if (data.rule.openTime) els.venueOpenTime.value = data.rule.openTime;
+        els.venueOpenOnHolidays.checked = data.rule.openOnHolidays !== false;
+        els.venueAllowSameDay.checked = Boolean(data.rule.allowSameDay);
+        const closed = Array.isArray(data.rule.closedWeekdays) ? data.rule.closedWeekdays : [];
+        els.venueForm.querySelectorAll('input[name="closed-weekday"]').forEach((cb) => {
+          cb.checked = closed.includes(Number(cb.value));
+        });
+        updateVenueFormVisibility();
+        const excerpt = data.excerpt ? ` 原文摘录：${data.excerpt}` : '';
+        setDiscoverFeedback(`${data.message}（${data.ruleSummary}）。${excerpt}`, 'ok');
+      } else {
+        state.lastDiscoverVerified = false;
+        const msg = data.message || `当前无法自动获取${name}的预约信息，请手动添加`;
+        setDiscoverFeedback(msg, 'warn');
+      }
+    } catch (_err) {
+      state.lastDiscoverVerified = false;
+      setDiscoverFeedback(`当前无法自动获取${name}的预约信息，请手动添加`, 'warn');
+    } finally {
+      els.btnDiscoverVenue.disabled = false;
+    }
+  }
+
+  async function handleManualSync() {
+    if (!state.serverConnected) {
+      setSyncStatus('当前为纯静态模式，请先在本机运行 node server/index.js 并通过 http://127.0.0.1:8787 访问后再同步。', 'warn');
+      showToast('未连接本地服务端，无法实时抓取');
+      return;
+    }
+    if (state.syncing) return;
+
+    state.syncing = true;
+    els.btnSyncManual.disabled = true;
+    setSyncStatus('正在抓取官方公开页面并同步最新预约信息…', '');
+    try {
+      const res = await apiRequest('/api/sync/manual', {
+        method: 'POST',
+        body: JSON.stringify({})
+      });
+      if (res.status === 429) {
+        const msg = (res.data && res.data.message) || '请求过于频繁，请一分钟后再试';
+        setSyncStatus(msg, 'warn');
+        showToast(msg);
+        return;
+      }
+      if (res.ok && res.data) {
+        if (Array.isArray(res.data.venues)) {
+          state.serverVenues = res.data.venues;
+          render();
+        }
+        const okCount = res.data.summary ? res.data.summary.ok : 0;
+        const failCount = res.data.summary ? res.data.summary.failed : 0;
+        const tone = failCount > 0 && okCount === 0 ? 'warn' : 'ok';
+        setSyncStatus(res.data.message || '同步完成', tone);
+        showToast(res.data.message || '同步完成');
+      } else {
+        const msg = (res.data && res.data.message) || '同步失败，请稍后重试';
+        setSyncStatus(msg, 'warn');
+        showToast(msg);
+      }
+    } catch (_err) {
+      setSyncStatus('连接本地服务端失败，请确认本地服务正在运行。', 'warn');
+      showToast('连接本地服务端失败');
+    } finally {
+      state.syncing = false;
+      els.btnSyncManual.disabled = false;
+    }
   }
 
   function updateVenueFormVisibility() {
@@ -738,7 +697,7 @@
     return value;
   }
 
-  function handleVenueFormSubmit(event) {
+  async function handleVenueFormSubmit(event) {
     event.preventDefault();
     setVenueFormError('');
 
@@ -746,6 +705,7 @@
       const editingId = els.venueEditId.value;
       const name = els.venueName.value.trim();
       const channel = els.venueChannel.value.trim();
+      const sourceUrl = els.venueSourceUrl.value.trim();
       if (!name) throw new Error('请填写场馆名称');
       if (!channel) throw new Error('请填写官方预约渠道');
 
@@ -784,29 +744,49 @@
         rule.sameDayCutoff = validateTime(els.venueSameDayCutoff.value, '当天预约截止时间');
       }
 
-      const record = Storage.upsertCustomVenue({
+      const payload = {
         id: editingId || undefined,
         name,
         category: els.venueCategory.value,
         district: els.venueDistrict.value.trim() || '北京',
         channel,
+        sourceUrl,
         rule,
         ruleSummary: Calc.buildRuleSummary(rule),
         tips: els.venueTips.value.trim(),
+        verificationStatus: state.lastDiscoverVerified ? 'verified' : 'manual',
         lastVerified: Calc.formatBeijingDate(Date.now())
-      });
+      };
 
-      state.selectedMap.delete(record.id);
+      let savedName = name;
+      let savedId = editingId;
+      if (state.serverConnected) {
+        const res = await apiRequest('/api/venues', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok || !res.data || !res.data.ok) {
+          throw new Error((res.data && res.data.message) || '保存到本地服务端失败');
+        }
+        state.serverVenues = res.data.venues;
+        savedName = res.data.venue.name;
+        savedId = res.data.venue.id;
+      } else {
+        const record = Storage.upsertCustomVenue(payload);
+        savedName = record.name;
+        savedId = record.id;
+      }
+
       state.favorites = new Set(Storage.getFavorites());
       closeVenueModal();
       render();
-      showToast(editingId ? `已更新「${record.name}」` : `已添加「${record.name}」`);
+      showToast(editingId ? `已更新「${savedName}」` : `已添加「${savedName}」`);
     } catch (error) {
       setVenueFormError(error.message || '保存失败，请检查填写内容');
     }
   }
 
-  function handleVenueDelete() {
+  async function handleVenueDelete() {
     const venueId = els.venueEditId.value;
     const venue = getVenues().find((item) => item.id === venueId && item.isCustom);
     if (!venue) return;
@@ -814,32 +794,76 @@
       return;
     }
 
-    Storage.deleteCustomVenue(venueId);
-    state.selectedMap.delete(venueId);
+    if (state.serverConnected) {
+      try {
+        const res = await apiRequest(`/api/venues/${encodeURIComponent(venueId)}`, {
+          method: 'DELETE'
+        });
+        if (!res.ok || !res.data || !res.data.ok) {
+          setVenueFormError((res.data && res.data.message) || '删除失败');
+          return;
+        }
+        state.serverVenues = res.data.venues;
+      } catch (_err) {
+        setVenueFormError('连接本地服务端失败，无法删除');
+        return;
+      }
+      Storage.removeFavorite(venueId);
+    } else {
+      Storage.deleteCustomVenue(venueId);
+    }
+
     state.favorites = new Set(Storage.getFavorites());
     closeVenueModal();
     render();
     showToast(`已删除「${venue.name}」`);
   }
 
-  function toggleBatchSelection(venueId) {
-    if (state.selectedMap.has(venueId)) {
-      state.selectedMap.delete(venueId);
-    } else {
-      const row = lastRenderedRows.find((r) => r.venue.id === venueId);
-      if (row && row.reminderItem) {
-        state.selectedMap.set(venueId, row.reminderItem);
-      }
+  async function connectLocalServerAndDailySync() {
+    if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') {
+      return;
     }
-    render();
+    try {
+      const health = await apiRequest('/api/health');
+      if (!health.ok || !health.data || !health.data.ok) return;
+      state.serverConnected = true;
+
+      const listRes = await apiRequest('/api/venues');
+      if (listRes.ok && listRes.data && Array.isArray(listRes.data.venues)) {
+        state.serverVenues = listRes.data.venues;
+        render();
+      }
+
+      // 场景(2)：当天首次打开自动触发一次后台同步，不阻塞首屏展示
+      const dailyRes = await apiRequest('/api/sync/daily-open', {
+        method: 'POST',
+        body: JSON.stringify({})
+      });
+      if (dailyRes.ok && dailyRes.data) {
+        if (Array.isArray(dailyRes.data.venues)) {
+          state.serverVenues = dailyRes.data.venues;
+          render();
+        }
+        if (dailyRes.data.triggered && dailyRes.data.summary) {
+          const { ok, failed } = dailyRes.data.summary;
+          setSyncStatus(
+            `今日首次打开已完成自动同步：更新 ${ok} 个，未能自动获取 ${failed} 个。`,
+            failed > 0 && ok === 0 ? 'warn' : 'ok'
+          );
+        }
+      }
+    } catch (_err) {
+      // 纯静态环境（如 GitHub Pages）自动降级，保持静默
+      state.serverConnected = false;
+    }
   }
 
   function init() {
-    detectWeChat();
     const now = new Date();
     state.targetDate = getDefaultTargetDate(now);
     bindEvents();
     render();
+    void connectLocalServerAndDailySync();
 
     // 每 15 秒刷新一次倒计时与北京时间
     setInterval(render, 15000);

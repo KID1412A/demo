@@ -3,11 +3,8 @@
 
   const KEYS = {
     favorites: 'bj_booking_favorites_v1',
-    leadMinutes: 'bj_booking_lead_minutes_v1',
     customVenues: 'bj_booking_custom_venues_v1'
   };
-
-  const VALID_LEAD_OPTIONS = [0, 5, 10, 15, 30];
 
   function safeReadJson(key, fallback) {
     try {
@@ -57,18 +54,6 @@
     return next;
   }
 
-  function getLeadMinutes() {
-    const val = Number(safeReadJson(KEYS.leadMinutes, 10));
-    return VALID_LEAD_OPTIONS.includes(val) ? val : 10;
-  }
-
-  function saveLeadMinutes(minutes) {
-    const num = Number(minutes);
-    const safe = VALID_LEAD_OPTIONS.includes(num) ? num : 10;
-    safeWriteJson(KEYS.leadMinutes, safe);
-    return safe;
-  }
-
   function getCustomVenues() {
     const list = safeReadJson(KEYS.customVenues, []);
     return Array.isArray(list) ? list : [];
@@ -106,13 +91,10 @@
 
   const exported = {
     KEYS,
-    VALID_LEAD_OPTIONS,
     getFavorites,
     saveFavorites,
     toggleFavorite,
     removeFavorite,
-    getLeadMinutes,
-    saveLeadMinutes,
     getCustomVenues,
     saveCustomVenues,
     upsertCustomVenue,
