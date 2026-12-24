@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_quota_text">#F3F6FB</color>
+    <color name="notif_quota_name">#9AA8BF</color>
+    <color name="notif_run_text">#4ADE80</color>
+    <color name="notif_run_bg">#2622C55E</color>
+    <color name="notif_wait_text">#FCD34D</color>
+    <color name="notif_wait_bg">#2EF59E0B</color>
+    <color name="notif_done_text">#CBD5E1</color>
+    <color name="notif_done_bg">#2494A3B8</color>
+    <color name="notif_fail_text">#FCA5A5</color>
+    <color name="notif_fail_bg">#2EEF4444</color>
+    <color name="notif_friday_text">#FFB347</color>
+    <color name="notif_catpaw_text">#C084FC</color>
+    <color name="notif_codex_text">#5CE1E6</color>
+</resources>
