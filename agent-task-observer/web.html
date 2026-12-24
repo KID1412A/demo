@@ -137,6 +137,63 @@
   .card.wait { border-color: rgba(247,199,52,.72); background: linear-gradient(145deg, #2b210b, #1c1507); }
   .card.run  { border-color: rgba(61,224,133,.36); background: linear-gradient(145deg, #11241c, #0e1915); }
   .card.fail { border-color: rgba(255,122,112,.60); background: linear-gradient(145deg, #2e1211, #1e0b0a); }
+  .card.pinned {
+    border-color: rgba(247,199,52,.56);
+    background-image: linear-gradient(145deg, rgba(247,199,52,.09), rgba(247,199,52,.03)), linear-gradient(145deg, #1c2436, #141a26);
+    box-shadow: inset 0 0 0 1px rgba(247,199,52,.14);
+  }
+  .card.pinned.run  { background-image: linear-gradient(145deg, rgba(247,199,52,.06), rgba(247,199,52,.02)), linear-gradient(145deg, #11241c, #0e1915); }
+  .card.pinned.wait { background-image: linear-gradient(145deg, rgba(247,199,52,.10), rgba(247,199,52,.04)), linear-gradient(145deg, #2b210b, #1c1507); }
+  .card.pinned.fail { background-image: linear-gradient(145deg, rgba(247,199,52,.06), rgba(247,199,52,.02)), linear-gradient(145deg, #2e1211, #1e0b0a); }
+  .approval-sticky-bar {
+    position: sticky; top: 8px; z-index: 40;
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 12px; margin-bottom: 10px; border-radius: 12px;
+    background: rgba(43, 33, 11, .95); border: 1px solid rgba(247, 199, 52, .72);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .42); backdrop-filter: blur(8px);
+    font-size: 12.5px; font-weight: 700; color: #ffe58f;
+  }
+  .approval-sticky-bar.show { display: flex; }
+  .approval-section-head {
+    display: flex; align-items: center; gap: 8px; padding: 2px 2px 0;
+    font-size: 12px; font-weight: 700; color: #ffd966;
+  }
+  .approval-section-head::after {
+    content: ""; flex: 1; height: 1px; background: rgba(247,199,52,.35);
+  }
+  .pin-section-head {
+    display: flex; align-items: center; gap: 8px; padding: 2px 2px 0;
+    font-size: 11.5px; font-weight: 700; color: rgba(255,217,102,.90);
+  }
+  .pin-section-head::after {
+    content: ""; flex: 1; height: 1px; background: rgba(247,199,52,.22);
+  }
+  .pin-divider {
+    display: flex; align-items: center; gap: 8px; padding: 4px 2px 0;
+    font-size: 11.5px; font-weight: 600; color: var(--muted);
+  }
+  .pin-divider::after {
+    content: ""; flex: 1; height: 1px; background: rgba(255,255,255,.12);
+  }
+  .pin-btn {
+    flex: 0 0 auto; width: 36px; height: 36px; padding: 0; border-radius: 9px;
+    border: 1px solid rgba(255,255,255,.16); background: rgba(255,255,255,.08);
+    color: var(--muted); font-size: 16px; cursor: pointer;
+  }
+  .card.pinned .pin-btn { color: #ffd966; border-color: rgba(247,199,52,.55); background: rgba(247,199,52,.15); }
+  .pin-backdrop {
+    position: fixed; inset: 0; z-index: 70; display: none; align-items: flex-end; justify-content: center;
+    padding: 16px 12px calc(16px + env(safe-area-inset-bottom)); background: rgba(0,0,0,.58);
+  }
+  .pin-backdrop.show { display: flex; }
+  .pin-sheet {
+    width: min(420px, 100%); padding: 16px; border-radius: 16px;
+    background: var(--surface); border: 1px solid rgba(255,255,255,.18);
+    box-shadow: 0 16px 48px rgba(0,0,0,.55); display: flex; flex-direction: column; gap: 10px;
+  }
+  .pin-sheet-title { font-size: 15px; font-weight: 700; }
+  .pin-sheet-subtitle { font-size: 12px; line-height: 1.5; color: var(--muted); word-break: break-word; }
+  .pin-sheet-error { min-height: 18px; font-size: 12px; color: var(--fail); }
   .bar { width: 4px; flex: 0 0 4px; background: var(--done); }
   .card.run .bar { background: var(--run); }
   .card.wait .bar { background: var(--wait); }
@@ -155,6 +212,9 @@
   .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .model { color: var(--cyan); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
   .effort { background: rgba(0,0,0,.35); color: #fad66b; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; font-family: ui-monospace, monospace; }
+  .model-list { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow: auto; }
+  .model-option { text-align: left; font-weight: 600; word-break: break-all; }
+  .model-option.current { border-color: rgba(78,222,255,.6); color: var(--cyan); }
   .title { font-size: 13px; line-height: 1.4; color: rgba(243,246,251,.92); word-break: break-word; }
   .detail { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -217,6 +277,20 @@
     background: rgba(0,0,0,.35); color: var(--text); font-size: 14px;
   }
   .empty { text-align: center; color: var(--muted); padding: 36px 0; font-size: 13px; }
+  #sessions {margin-bottom:12px; border:1px solid var(--border);border-radius:14px;background:var(--surface)}
+  #sessions summary {cursor:pointer;font-weight:600;padding:13px 14px;min-height:44px}
+  .session-filters {display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0 12px}
+  .session-filters input,.session-filters select {background:var(--bg);color:var(--text);font-size:16px;
+    border:1px solid var(--border);border-radius:8px;min-height:44px;min-width:0;padding:6px 9px;color-scheme:dark}
+  #sessionQuery {grid-column:1/-1}
+  #sessionResults {max-height:55vh;overflow:auto;overscroll-behavior:contain}
+  .session-row {display:block;background:none;color:var(--text);cursor:pointer;text-align:left;border:0;
+    width:100%;min-height:48px;padding:11px 14px;border-top:1px solid var(--border);overflow-wrap:anywhere;font-size:14px}
+  .session-row small {display:block;color:var(--muted);margin-top:5px;line-height:1.5}
+  .session-row:active {background:rgba(92,225,230,.08)}
+  .session-status {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;
+    color:var(--muted);font-size:12px}
+  #historyReadonly {padding:8px 14px;color:var(--muted);font-size:13px;text-align:center}
 
   .history-backdrop {
     position: fixed; inset: 0; z-index: 49;
@@ -372,10 +446,50 @@
   </div>
 
   <main id="appView" style="display:none">
+    <div id="approvalStickyBar" class="approval-sticky-bar" role="status" aria-live="polite">
+      <span id="approvalStickyText">⚠️ 有待审批请求</span>
+      <button id="approvalJumpBtn" class="btn warn" style="min-height:30px;padding:0 12px;font-size:12px" type="button">去处理</button>
+    </div>
+    <details id="sessions">
+      <summary>全部历史会话</summary>
+      <div class="session-filters">
+        <input id="sessionQuery" type="search" placeholder="搜索项目、标题或会话 ID" aria-label="搜索项目、标题或会话 ID">
+        <select id="sessionKind" aria-label="客户端"><option value="">全部客户端</option>
+          <option value="codex">Codex</option><option value="claude">Claude</option>
+          <option value="pi">Pi</option><option value="opencode">OpenCode</option></select>
+        <select id="sessionDays" aria-label="更新时间"><option value="0">全部时间</option>
+          <option value="1">近 24 小时</option><option value="7">近 7 天</option>
+          <option value="30">近 30 天</option><option value="90">近 90 天</option></select>
+      </div>
+      <div class="session-status"><span id="sessionInfo" role="status"></span>
+        <button class="icon-btn" id="sessionReload" type="button">刷新列表</button></div>
+      <div id="sessionResults"></div>
+    </details>
     <div id="quotas" class="quotas"></div>
     <div id="filters" class="filters"></div>
     <div id="cards" class="cards"></div>
   </main>
+</div>
+
+<div id="pinBackdrop" class="pin-backdrop" hidden>
+  <section id="pinSheet" class="pin-sheet" role="dialog" aria-modal="true" aria-labelledby="pinSheetTitle">
+    <div id="pinSheetTitle" class="pin-sheet-title">会话操作</div>
+    <div id="pinSheetSubtitle" class="pin-sheet-subtitle"></div>
+    <button id="pinConfirmBtn" class="btn primary" type="button">置顶会话</button>
+    <button id="pinCancelBtn" class="btn" type="button">取消</button>
+    <div id="pinSheetError" class="pin-sheet-error" role="alert"></div>
+  </section>
+</div>
+
+<div id="modelBackdrop" class="pin-backdrop" hidden>
+  <section id="modelSheet" class="pin-sheet" role="dialog" aria-modal="true" aria-labelledby="modelSheetTitle">
+    <div id="modelSheetTitle" class="pin-sheet-title">切换模型</div>
+    <div id="modelSheetSubtitle" class="pin-sheet-subtitle"></div>
+    <div id="modelList" class="model-list"></div>
+    <button id="modelBackBtn" class="btn" type="button" hidden>返回重选模型</button>
+    <button id="modelCancelBtn" class="btn" type="button">取消</button>
+    <div id="modelSheetError" class="pin-sheet-error" role="alert"></div>
+  </section>
 </div>
 
 <div id="historyBackdrop" class="history-backdrop"></div>
@@ -389,6 +503,7 @@
     <div id="historyTopTip" class="history-top-tip"></div>
     <div id="historyList" style="display:flex;flex-direction:column;gap:10px"></div>
   </div>
+  <div id="historyReadonly" hidden></div>
   <div id="historyFoot" class="history-foot">
     <div class="composer">
       <input id="historyInput" placeholder="发送消息到当前会话…">
@@ -402,32 +517,48 @@
 const STORE_KEY = 'ato_web_token';
 let token = localStorage.getItem(STORE_KEY) || '';
 const urlParams = new URLSearchParams(location.search);
-if (urlParams.get('token')) {
-  token = urlParams.get('token').trim();
-  localStorage.setItem(STORE_KEY, token);
+const pairCode = (urlParams.get('pair') || '').trim();
+if (pairCode) {
   history.replaceState({}, '', location.pathname);
+}
+if (window.AndroidDashboard && typeof window.AndroidDashboard.getToken === 'function') {
+  const nativeToken = String(window.AndroidDashboard.getToken() || '').trim();
+  if (nativeToken) {
+    token = nativeToken;
+    localStorage.setItem(STORE_KEY, token);
+  }
 }
 
 let snapshot = { quotas: [], tasks: [] };
 let stateFilter = '全部';
 let channelFilter = null;
 let openReplyId = null;
+let pinSheetTaskId = null;
+let pinBusy = false;
+let pinPress = null;
+let modelSheetTaskId = null;
+let modelBusy = false;
+let modelSheetItems = [];
+let modelSheetSelected = null;
 const replyCache = new Map();
 const draftCache = new Map();
 const noticeMap = new Map();
 let busySend = new Set();
 let busyApprove = new Set();
 let fetchingSnapshot = false;
+let snapshotEpoch = 0;
 let lastSyncAt = null;
 let loadedWebVersion = null;
 let historyState = {
   open: false,
+  epoch: 0,
   task: null,
   messages: [],
   nextBefore: 0,
   hasMore: false,
   loading: false,
-  sending: false
+  sending: false,
+  pending: []
 };
 
 const $ = id => document.getElementById(id);
@@ -650,6 +781,11 @@ async function api(path, opts = {}) {
 }
 
 function showAuth(msg = '') {
+  $('sessions').open = false;
+  sessionRequest++;
+  sessionIndex = [];
+  $('sessionResults').replaceChildren();
+  if (historyState.open) closeHistory(true);
   $('appView').style.display = 'none';
   $('authView').style.display = 'flex';
   $('authErr').textContent = msg;
@@ -667,24 +803,74 @@ function isTyping() {
   return el && el.tagName === 'INPUT' && el.dataset.taskId;
 }
 
+function canAutoReloadOnUpdate(state = {}) {
+  if (!state.loadedWebVersion || !state.nextWebVersion || state.nextWebVersion === state.loadedWebVersion) return false;
+  if (state.nativeStale) return false;
+  if (state.allowReloadOnUpdate) return true;
+  if (state.typing || state.historyOpen || state.replyOpen || state.hasDrafts) return false;
+  if (state.busy || state.pinSheetOpen || state.modelSheetOpen || state.sleepPanelOpen || state.sessionsOpen || state.hasPendingApprovals) return false;
+  return true;
+}
+
 async function fetchSnapshot(forceRender = false, allowReloadOnUpdate = false) {
   if (!token) return showAuth();
   if (fetchingSnapshot && !forceRender) return;
   fetchingSnapshot = true;
+  const ticket = ++snapshotEpoch;
   try {
-    snapshot = await api('/api/snapshot');
+    const fresh = await api('/api/snapshot');
+    if (ticket !== snapshotEpoch) return;
+    snapshot = fresh;
+    if (openReplyId && !(snapshot.tasks || []).some(t => t.id === openReplyId && t.terminalTargetId)) {
+      openReplyId = null;
+      forceRender = true;
+    }
+    if (historyState.open && historyState.task?.terminalTargetId) {
+      // Keep the selected history pinned even if its tab closes, moves or changes sessions.
+      const current = (snapshot.tasks || []).find(t => sameHistoryTarget(historyState.task, t));
+      if (!current) {
+        historyState.task = { ...historyState.task, terminalTargetId: null };
+        historyAccess(historyState.task, '终端已关闭或切换，仍可查看原会话');
+      }
+    }
     if (snapshot.webVersion) {
       if (loadedWebVersion === null) {
         loadedWebVersion = snapshot.webVersion;
-      } else if (allowReloadOnUpdate && snapshot.webVersion !== loadedWebVersion) {
-        location.reload();
-        return;
+      } else {
+        const activeTag = document.activeElement?.tagName;
+        const hasDrafts = Array.from(draftCache.values()).some(v => String(v || '').trim().length > 0);
+        const hasPendingApprovals = (snapshot.tasks || []).some(t => (t.approvals || []).length > 0);
+        if (canAutoReloadOnUpdate({
+          loadedWebVersion,
+          nextWebVersion: snapshot.webVersion,
+          nativeStale: snapshot.nativeStale === true,
+          allowReloadOnUpdate,
+          typing: isTyping() || activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT',
+          historyOpen: historyState.open,
+          replyOpen: !!openReplyId,
+          hasDrafts,
+          busy: busySend.size > 0 || busyApprove.size > 0,
+          pinSheetOpen: $('pinBackdrop')?.classList.contains('show') === true,
+          modelSheetOpen: $('modelBackdrop')?.classList.contains('show') === true,
+          sleepPanelOpen: $('sleepPanel')?.classList.contains('show') === true,
+          sessionsOpen: $('sessions')?.open === true,
+          hasPendingApprovals
+        })) {
+          location.reload();
+          return;
+        }
       }
     }
-    lastSyncAt = new Date();
-    $('connDot').classList.remove('off');
-    $('syncTime').textContent = '已同步 ' + fmtTime(lastSyncAt);
-    $('offlineBanner').classList.remove('show');
+    lastSyncAt = snapshot.nativeLastSuccessAt > 0 ? new Date(snapshot.nativeLastSuccessAt) : new Date();
+    const nativeStale = snapshot.nativeStale === true;
+    $('connDot').classList.toggle('off', nativeStale);
+    $('syncTime').textContent = (nativeStale ? '旧数据 · ' : '已同步 ') + fmtTime(lastSyncAt);
+    if (nativeStale) {
+      $('offlineText').textContent = `本次同步失败 · 当前显示 ${fmtTime(lastSyncAt)} 的旧数据`;
+      $('offlineBanner').classList.add('show');
+    } else {
+      $('offlineBanner').classList.remove('show');
+    }
     showApp();
     if (!historyState.open && (forceRender || !isTyping())) render();
   } catch (e) {
@@ -696,7 +882,7 @@ async function fetchSnapshot(forceRender = false, allowReloadOnUpdate = false) {
       $('offlineBanner').classList.add('show');
     }
   } finally {
-    fetchingSnapshot = false;
+    if (ticket === snapshotEpoch) fetchingSnapshot = false;
   }
 }
 
@@ -711,6 +897,226 @@ async function loadReplies(task) {
     replyCache.set(task.id, { loading: false, items: [] });
   }
   render();
+}
+
+function pinKeyForTask(task) {
+  if (!task) return '';
+  if (task.pinKey) return task.pinKey;
+  return task.agentKind && task.sessionId ? `${task.agentKind}:${task.sessionId}` : '';
+}
+
+function pinRequestBody(task, pinned) {
+  return { agentKind: task?.agentKind || '', sessionId: task?.sessionId || '', pinned };
+}
+
+function pinActionLabel(task) {
+  return task?.pinned ? '取消置顶' : '置顶会话';
+}
+
+function openPinSheet(taskId) {
+  const task = (snapshot.tasks || []).find(t => t.id === taskId);
+  if (!task || !pinKeyForTask(task)) return;
+  if (pinSheetTaskId === taskId && $('pinBackdrop').classList.contains('show')) return;
+  pinSheetTaskId = taskId;
+  pinBusy = false;
+  $('pinSheetError').textContent = '';
+  renderPinSheet();
+  $('pinBackdrop').hidden = false;
+  $('pinBackdrop').classList.add('show');
+  $('pinConfirmBtn').focus();
+}
+
+function closePinSheet() {
+  pinSheetTaskId = null;
+  pinBusy = false;
+  $('pinBackdrop').classList.remove('show');
+  $('pinBackdrop').hidden = true;
+  $('pinSheetError').textContent = '';
+}
+
+function renderPinSheet() {
+  const task = (snapshot.tasks || []).find(t => t.id === pinSheetTaskId);
+  if (!task) { closePinSheet(); return; }
+  $('pinSheetSubtitle').textContent = `${task.tabLabel} · ${task.title}\n${task.pinned ? '取消后恢复普通列表位置。' : '置顶后优先展示；会话结束后仍保留在列表中。'}`;
+  $('pinConfirmBtn').textContent = pinActionLabel(task);
+  $('pinConfirmBtn').disabled = pinBusy;
+}
+
+async function submitPinChange() {
+  const task = (snapshot.tasks || []).find(t => t.id === pinSheetTaskId);
+  if (!task || pinBusy) return;
+  const pinned = !task.pinned;
+  pinBusy = true;
+  renderPinSheet();
+  $('pinSheetError').textContent = '';
+  try {
+    const res = await api('/api/pin', {
+      method: 'POST',
+      body: JSON.stringify(pinRequestBody(task, pinned))
+    });
+    if (res.ok !== true) throw new Error(res.error || '置顶状态保存失败');
+    task.pinned = pinned;
+    task.pinKey = pinKeyForTask(task);
+    closePinSheet();
+    await fetchSnapshot(true);
+  } catch (e) {
+    if (e.message !== 'unauthorized') $('pinSheetError').textContent = e.message || '网络错误，保存失败';
+  } finally {
+    pinBusy = false;
+    renderPinSheet();
+  }
+}
+
+const MODEL_KINDS = ['pi', 'claude', 'codex'];
+
+function canSwitchModel(task) {
+  return !!task && task.terminalApp === 'iTerm2' && !!task.terminalTargetId &&
+    MODEL_KINDS.includes(String(task.agentKind || '').toLowerCase());
+}
+
+function modelRequestBody(task, model, reasoning = '') {
+  const body = { taskID: task?.id || '', targetId: task?.terminalTargetId || '', model: String(model || '') };
+  const effort = String(reasoning || '').trim();
+  if (effort) body.reasoning = effort;
+  return body;
+}
+
+function modelOptionLabel(option) {
+  return option.label && option.label !== option.id ? `${option.label}（${option.id}）` : option.id;
+}
+
+function modelReasoningLevels(option) {
+  return Array.isArray(option?.reasoningLevels) ? option.reasoningLevels.filter(Boolean) : [];
+}
+
+function isCurrentModel(task, option) {
+  const current = String(task?.modelName || '');
+  return !!current && (option.id === current || option.id.endsWith('/' + current));
+}
+
+function openModelSheet(taskId) {
+  const task = (snapshot.tasks || []).find(t => t.id === taskId);
+  if (!canSwitchModel(task)) return;
+  modelSheetTaskId = taskId;
+  modelBusy = false;
+  modelSheetItems = [];
+  modelSheetSelected = null;
+  $('modelSheetTitle').textContent = '切换模型';
+  $('modelSheetSubtitle').textContent = `${task.tabLabel} · 当前模型 ${task.modelName || '未知'}${task.reasoningEffort ? `（${task.reasoningEffort}）` : ''}`;
+  $('modelBackBtn').hidden = true;
+  $('modelSheetError').textContent = '';
+  $('modelList').innerHTML = '<div class="detail">正在读取模型清单…</div>';
+  $('modelBackdrop').hidden = false;
+  $('modelBackdrop').classList.add('show');
+  loadModelSheet(task);
+}
+
+function closeModelSheet() {
+  modelSheetTaskId = null;
+  modelBusy = false;
+  modelSheetItems = [];
+  modelSheetSelected = null;
+  $('modelBackdrop').classList.remove('show');
+  $('modelBackdrop').hidden = true;
+  $('modelBackBtn').hidden = true;
+  $('modelList').innerHTML = '';
+  $('modelSheetError').textContent = '';
+}
+
+async function loadModelSheet(task) {
+  const kind = String(task.agentKind || '').toLowerCase();
+  try {
+    const data = await api('/api/models?kind=' + encodeURIComponent(kind));
+    if (modelSheetTaskId !== task.id) return;
+    modelSheetItems = (data.models || []).filter(m => m && m.id);
+    renderModelSheet(task);
+  } catch (e) {
+    if (modelSheetTaskId !== task.id) return;
+    if (e.message !== 'unauthorized') {
+      $('modelList').innerHTML = '<div class="detail">模型清单加载失败，请重试</div>';
+    }
+  }
+}
+
+function renderModelSheet(task) {
+  if (modelSheetSelected) {
+    renderReasoningList(task, modelSheetSelected);
+  } else {
+    renderModelList(task, modelSheetItems);
+  }
+}
+
+function renderModelList(task, items) {
+  $('modelSheetTitle').textContent = '切换模型';
+  $('modelSheetSubtitle').textContent = `${task.tabLabel} · 当前模型 ${task.modelName || '未知'}${task.reasoningEffort ? `（${task.reasoningEffort}）` : ''}`;
+  $('modelBackBtn').hidden = true;
+  if (!items.length) {
+    $('modelList').innerHTML = '<div class="detail">该客户端暂无可切换的模型</div>';
+    return;
+  }
+  $('modelList').innerHTML = items.map(m =>
+    `<button class="btn model-option${isCurrentModel(task, m) ? ' current' : ''}" data-model-pick="${esc(m.id)}" ${modelBusy ? 'disabled' : ''} type="button">${esc(modelOptionLabel(m))}${isCurrentModel(task, m) ? ' · 当前' : ''}</button>`
+  ).join('');
+}
+
+function renderReasoningList(task, option) {
+  const levels = modelReasoningLevels(option);
+  const currentEffort = String(task.reasoningEffort || '').trim();
+  const sameModel = isCurrentModel(task, option);
+  $('modelSheetTitle').textContent = '选择思考强度';
+  $('modelSheetSubtitle').textContent = `${modelOptionLabel(option)} · 当前强度 ${currentEffort || '默认'}`;
+  $('modelBackBtn').hidden = false;
+  $('modelBackBtn').disabled = modelBusy;
+  const keepLabel = sameModel ? '保持当前强度' : '使用默认强度（不指定）';
+  const rows = [
+    `<button class="btn model-option" data-reasoning-pick="" ${modelBusy ? 'disabled' : ''} type="button">${esc(keepLabel)}</button>`,
+    ...levels.map(level => {
+      const isCur = !!currentEffort && level.toLowerCase() === currentEffort.toLowerCase();
+      return `<button class="btn model-option${isCur ? ' current' : ''}" data-reasoning-pick="${esc(level)}" ${modelBusy ? 'disabled' : ''} type="button">${esc(level)}${isCur ? ' · 当前' : ''}</button>`;
+    }),
+  ];
+  $('modelList').innerHTML = rows.join('');
+}
+
+async function pickModelOption(modelId) {
+  const task = (snapshot.tasks || []).find(t => t.id === modelSheetTaskId);
+  if (!task || modelBusy || !modelId) return;
+  const option = modelSheetItems.find(m => m.id === modelId);
+  if (option && modelReasoningLevels(option).length > 0) {
+    modelSheetSelected = option;
+    $('modelSheetError').textContent = '';
+    renderReasoningList(task, option);
+    return;
+  }
+  await submitModelSwitch(modelId, '');
+}
+
+async function submitModelSwitch(modelId, reasoning = '') {
+  const task = (snapshot.tasks || []).find(t => t.id === modelSheetTaskId);
+  if (!task || modelBusy || !modelId) return;
+  modelBusy = true;
+  $('modelSheetError').textContent = '';
+  renderModelSheet(task);
+  try {
+    const res = await api('/api/model', {
+      method: 'POST',
+      body: JSON.stringify(modelRequestBody(task, modelId, reasoning))
+    });
+    if (res.ok) {
+      closeModelSheet();
+      const suffix = reasoning ? `（${reasoning}）` : '';
+      noticeMap.set(task.id, { text: `已发送切换模型命令：${modelId}${suffix}`, err: false });
+      fetchSnapshot(true);
+      setTimeout(() => { noticeMap.delete(task.id); if (!isTyping()) render(); }, 3000);
+    } else {
+      $('modelSheetError').textContent = res.error || '切换失败';
+    }
+  } catch (e) {
+    if (e.message !== 'unauthorized') $('modelSheetError').textContent = '网络错误，切换失败';
+  } finally {
+    modelBusy = false;
+    if (modelSheetTaskId === task.id && modelSheetItems.length) renderModelSheet(task);
+  }
 }
 
 function render() {
@@ -758,7 +1164,7 @@ function render() {
   const hasGhostty = tasks.some(t => t.terminalApp === 'Ghostty');
   const showTermBadge = hasITerm && hasGhostty;
 
-  $('cards').innerHTML = visible.map(t => {
+  const renderCard = t => {
     const sc = clsForState(t.state);
     const canReply = t.terminalApp === 'iTerm2' && !!t.terminalTargetId;
     const expanded = openReplyId === t.id;
@@ -792,7 +1198,8 @@ function render() {
       if (!expanded) {
         replyHTML = `
           <div class="reply-bar">
-            <span class="notice ${notice?.err ? 'err' : ''}">${notice ? esc(notice.text) : ''}</span>
+            ${canSwitchModel(t) ? `<button class="reply-toggle" data-model-open="${esc(t.id)}" aria-label="切换模型" type="button">切换模型</button>` : ''}
+            <span class="notice ${notice?.err ? 'err' : ''}" style="flex:1;min-width:0">${notice ? esc(notice.text) : ''}</span>
             <div style="display:flex;gap:6px;flex:0 0 auto">
               <button class="reply-toggle" data-open-history="${esc(t.id)}" type="button">历史会话</button>
               <button class="reply-toggle" data-open-reply="${esc(t.id)}" type="button">回复</button>
@@ -830,12 +1237,13 @@ function render() {
     }
 
     return `
-      <section class="card ${sc}">
+      <section class="card ${sc}${t.pinned ? ' pinned' : ''}" data-pin-task="${esc(t.id)}">
         <div class="bar"></div>
         <div class="card-body">
           <div class="row">
             <div class="tab">${esc(t.tabLabel)}</div>
             <span class="spacer"></span>
+            <button class="pin-btn" data-pin-open="${esc(t.id)}" aria-label="${t.pinned ? '取消置顶' : '置顶会话'}" title="${t.pinned ? '取消置顶' : '置顶会话'}" type="button">${t.pinned ? '📌' : '📍'}</button>
             <span class="badge">${esc(t.state)}</span>
           </div>
           <div class="meta">
@@ -851,7 +1259,28 @@ function render() {
           ${approvalsHTML}
         </div>
       </section>`;
-  }).join('');
+  };
+
+  const approvalVisible = visible.filter(t => (t.approvals || []).length > 0);
+  const pinnedVisible = visible.filter(t => !(t.approvals || []).length && t.pinned);
+  const normalVisible = visible.filter(t => !(t.approvals || []).length && !t.pinned);
+  const sections = [];
+  if (approvalVisible.length) {
+    sections.push(`<div id="approvalSection" class="approval-section-head">⚠️ 待审批 · ${approvalVisible.length}</div>`);
+    sections.push(approvalVisible.map(renderCard).join(''));
+  }
+  if (pinnedVisible.length) {
+    sections.push(`<div class="pin-section-head">📌 已置顶 · ${pinnedVisible.length}</div>`);
+    sections.push(pinnedVisible.map(renderCard).join(''));
+  }
+  if ((approvalVisible.length || pinnedVisible.length) && normalVisible.length) {
+    sections.push(`<div class="pin-divider">其他会话 · ${normalVisible.length}</div>`);
+  }
+  if (normalVisible.length) {
+    sections.push(normalVisible.map(renderCard).join(''));
+  }
+  $('cards').innerHTML = sections.join('');
+  updateApprovalStickyBar();
 
   if (prevReplyScroll != null) {
     const curReplyList = document.querySelector('.replies-list');
@@ -867,19 +1296,129 @@ function render() {
   }
 }
 
+let sessionIndex = [];
+let sessionRequest = 0;
+let sessionLimit = 40;
+function renderSessionIndex() {
+  const matches = filterSessions(sessionIndex, $('sessionKind').value, $('sessionQuery').value,
+    Number($('sessionDays').value), Date.now());
+  const container = $('sessionResults');
+  const fragment = document.createDocumentFragment();
+  $('sessionInfo').textContent = matches.length ? '共 ' + matches.length + ' 个会话' :
+    (sessionIndex.length ? '无匹配，请更换关键词或筛选条件' : '暂无可用历史，稍后可刷新');
+  for (const item of matches.slice(0, sessionLimit)) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'session-row';
+    row.textContent = item.title;
+    const sub = document.createElement('small');
+    sub.textContent = [item.kind, item.project, new Date(item.updated).toLocaleString(),
+      item.sid.slice(0, 8), item.archived ? '已归档' : ''].filter(Boolean).join(' · ');
+    row.append(sub);
+    row.onclick = () => openHistory(readOnlySession(item));
+    fragment.append(row);
+  }
+  if (matches.length > sessionLimit) {
+    const more = document.createElement('button');
+    more.type = 'button'; more.className = 'session-row'; more.textContent = '显示更多';
+    more.onclick = () => { sessionLimit += 40; renderSessionIndex(); };
+    fragment.append(more);
+  }
+  container.replaceChildren(fragment);
+}
+async function reloadSessions() {
+  const ticket = ++sessionRequest;
+  $('sessionInfo').textContent = '正在读取历史目录…';
+  try {
+    const result = await api('/api/sessions', {timeoutMs: 15000});
+    if (ticket !== sessionRequest) return;
+    if (!Array.isArray(result.sessions)) throw Error('目录不可用');
+    sessionIndex = result.sessions;
+    sessionLimit = 40;
+    renderSessionIndex();
+  } catch (e) {
+    if (ticket === sessionRequest) $('sessionInfo').textContent = '历史目录加载失败，请重试';
+  }
+}
+$('sessions').ontoggle = () => { if ($('sessions').open) reloadSessions(); };
+$('sessionReload').onclick = reloadSessions;
+for (const control of ['sessionKind','sessionDays','sessionQuery']) {
+  $(control).oninput = () => {
+    sessionLimit = 40;
+    $('sessionResults').scrollTop = 0;
+    renderSessionIndex();
+  };
+}
+
+function historyMessageKey(message) {
+  return `${message.role}\n${message.text}`;
+}
+
+function sameUserText(a, b) {
+  const left = String(a).replace(/\s+/g, ' ').trim();
+  const right = String(b).replace(/\s+/g, ' ').trim();
+  return left === right || (left.length > 300 && right === left.slice(0, 300));
+}
+
+function mergeLatestHistory(existing, incoming, pending) {
+  let overlap = 0;
+  const max = Math.min(existing.length, incoming.length);
+  for (let size = max; size > 0; size--) {
+    let matches = true;
+    for (let i = 0; i < size; i++) {
+      if (historyMessageKey(existing[existing.length - size + i]) !== historyMessageKey(incoming[i])) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) { overlap = size; break; }
+  }
+  const added = incoming.slice(overlap);
+  const remaining = [...pending];
+  for (const message of added) {
+    if (message.role !== 'user') continue;
+    const index = remaining.findIndex(local => sameUserText(local.text, message.text));
+    if (index >= 0) remaining.splice(index, 1);
+  }
+  return { messages: existing.concat(added), added: added.length, pending: remaining };
+}
+
+function filterSessions(items, kind, search, days, now) {
+  const q = search.trim().toLowerCase();
+  return items.filter(item => (!kind || item.kind === kind) &&
+    (!days || item.updated >= now - days * 86400000) &&
+    (!q || [item.title,item.project,item.sid].some(v => (v || '').toLowerCase().includes(q))));
+}
+function readOnlySession(item) {
+  return {id: 'history:' + item.kind + ':' + item.sid, agentKind:item.kind, sessionId:item.sid,
+    channel:item.kind, tabLabel:item.title, terminalTargetId:null};
+}
+function sameHistoryTarget(task, live) {
+  return !!task.terminalTargetId && task.terminalTargetId === live.terminalTargetId &&
+    task.id === live.id && task.agentKind === live.agentKind && task.sessionId === live.sessionId;
+}
+function historyAccess(task, reason = '仅查看历史，不向终端发送消息') {
+  const canSend = task.terminalApp === 'iTerm2' && !!task.terminalTargetId;
+  $('historyFoot').style.display = canSend ? 'flex' : 'none';
+  $('historyReadonly').textContent = canSend ? '' : reason;
+  $('historyReadonly').hidden = canSend;
+}
+
 function renderHistoryView(mode = 'keep') {
   const stream = $('historyStream');
   const prevHeight = stream.scrollHeight;
   const prevTop = stream.scrollTop;
+  const nearBottom = prevHeight - prevTop - stream.clientHeight < 80;
+  const visibleMessages = historyState.messages.concat(historyState.pending || []);
 
   $('historyTopTip').textContent = historyState.loading
     ? '正在加载历史会话…'
     : historyState.hasMore
       ? '↑ 向上滑动加载更早历史'
-      : (historyState.messages.length ? '已加载全部历史会话' : '暂无可展示的历史会话');
+      : (visibleMessages.length ? '已加载全部历史会话' : '暂无可展示的历史会话');
 
   const chName = historyState.task?.channel || 'Agent';
-  $('historyList').innerHTML = historyState.messages.map(m => `
+  $('historyList').innerHTML = visibleMessages.map(m => `
     <div class="h-msg ${m.role === 'user' ? 'user' : 'assistant'}">
       <div class="h-role">${m.role === 'user' ? '你' : esc(chName)}</div>
       ${m.role === 'user'
@@ -888,7 +1427,7 @@ function renderHistoryView(mode = 'keep') {
     </div>
   `).join('');
 
-  if (mode === 'bottom') {
+  if (mode === 'bottom' || (mode === 'auto' && nearBottom)) {
     requestAnimationFrame(() => { stream.scrollTop = stream.scrollHeight; });
   } else if (mode === 'prepend') {
     const delta = stream.scrollHeight - prevHeight;
@@ -899,17 +1438,19 @@ function renderHistoryView(mode = 'keep') {
 async function openHistory(task) {
   historyState = {
     open: true,
+    epoch: historyState.epoch + 1,
     task,
     messages: [],
     nextBefore: 0,
     hasMore: false,
-    loading: true,
-    sending: false
+    loading: false,
+    sending: false,
+    pending: []
   };
   $('historyTitle').textContent = task.tabLabel || '历史会话';
   $('historyNotice').textContent = '';
   $('historyInput').value = '';
-  $('historyFoot').style.display = (task.terminalApp === 'iTerm2' && task.terminalTargetId) ? 'flex' : 'none';
+  historyAccess(task);
   document.querySelector('.wrap')?.classList.add('pushed');
   $('historyBackdrop').classList.add('show');
   $('historyView').classList.add('show');
@@ -920,33 +1461,51 @@ async function openHistory(task) {
   await fetchHistoryPage(true);
 }
 
-async function fetchHistoryPage(initial) {
-  if (!historyState.open || !historyState.task) return;
-  if (!initial && (historyState.loading || !historyState.hasMore)) return;
+async function fetchHistoryPage(initial, quiet = false) {
+  if (!historyState.open || !historyState.task || historyState.loading) return;
+  if (!initial && !historyState.hasMore) return;
+  const requestEpoch = historyState.epoch;
+  const requestTask = historyState.task;
   historyState.loading = true;
-  if (!initial) $('historyTopTip').textContent = '正在加载更早历史…';
+  if (!initial) {
+    $('historyTopTip').textContent = '正在加载更早历史…';
+  } else if (!quiet && historyState.messages.length === 0 && !(historyState.pending || []).length) {
+    $('historyTopTip').textContent = '正在加载历史会话…';
+  }
   try {
     const q = new URLSearchParams({
-      kind: historyState.task.agentKind || '',
-      sid: historyState.task.sessionId || '',
+      kind: requestTask.agentKind || '',
+      sid: requestTask.sessionId || '',
       before: String(initial ? 0 : historyState.nextBefore),
       limit: '12'
     });
     const data = await api('/api/history?' + q.toString(), { timeoutMs: 8000 });
+    if (!historyState.open || historyState.epoch !== requestEpoch ||
+        historyState.task?.id !== requestTask.id || historyState.task?.sessionId !== requestTask.sessionId) return;
     const incoming = data.messages || [];
-    historyState.nextBefore = data.nextBefore ?? (initial ? incoming.length : historyState.nextBefore + incoming.length);
     historyState.hasMore = !!data.hasMore;
     historyState.loading = false;
     if (initial) {
-      historyState.messages = incoming;
-      renderHistoryView('bottom');
+      const pendingBefore = (historyState.pending || []).length;
+      const firstLoad = historyState.messages.length === 0 && pendingBefore === 0;
+      const merged = mergeLatestHistory(historyState.messages, incoming, historyState.pending || []);
+      historyState.messages = merged.messages;
+      historyState.pending = merged.pending;
+      historyState.nextBefore = firstLoad
+        ? (data.nextBefore ?? incoming.length)
+        : historyState.nextBefore + merged.added;
+      if (firstLoad || merged.added > 0 || merged.pending.length !== pendingBefore || !quiet) {
+        renderHistoryView(firstLoad ? 'bottom' : 'auto');
+      }
     } else {
       historyState.messages = incoming.concat(historyState.messages);
+      historyState.nextBefore = data.nextBefore ?? (historyState.nextBefore + incoming.length);
       renderHistoryView('prepend');
     }
   } catch (e) {
-    historyState.loading = false;
-    $('historyTopTip').textContent = '加载失败，请点击右上角刷新重试';
+    if (historyState.epoch === requestEpoch && !quiet) $('historyTopTip').textContent = '加载失败，请点击右上角刷新重试';
+  } finally {
+    if (historyState.epoch === requestEpoch) historyState.loading = false;
   }
 }
 
@@ -956,7 +1515,9 @@ function closeHistory(fromPopState = false) {
     history.back();
     return;
   }
+  historyState.epoch++;
   historyState.open = false;
+  historyState.loading = false;
   document.querySelector('.wrap')?.classList.remove('pushed');
   $('historyBackdrop').classList.remove('show');
   $('historyView').classList.remove('show');
@@ -971,6 +1532,7 @@ window.addEventListener('popstate', () => {
 
 async function sendFromHistory() {
   const task = historyState.task;
+  const requestEpoch = historyState.epoch;
   const text = $('historyInput').value.trim();
   if (!task || !task.terminalTargetId || !text || historyState.sending) return;
   historyState.sending = true;
@@ -981,13 +1543,20 @@ async function sendFromHistory() {
   try {
     const res = await api('/api/send', {
       method: 'POST',
-      body: JSON.stringify({ targetId: task.terminalTargetId, text })
+      body: JSON.stringify({ taskID: task.id, targetId: task.terminalTargetId, text })
     });
+    if (!historyState.open || requestEpoch !== historyState.epoch || !sameHistoryTarget(task, historyState.task)) return;
     if (res.ok) {
       $('historyInput').value = '';
-      $('historyNotice').textContent = '已发送';
-      setTimeout(() => { if ($('historyNotice').textContent === '已发送') $('historyNotice').textContent = ''; }, 2000);
-      setTimeout(() => { if (historyState.open) fetchHistoryPage(true); }, 800);
+      if (historyState.open && historyState.epoch === requestEpoch &&
+          historyState.task?.id === task.id && historyState.task?.sessionId === task.sessionId) {
+        historyState.pending = [...(historyState.pending || []), { role: 'user', text }];
+        renderHistoryView('bottom');
+      }
+      const sentNotice = '已发送，正在同步历史…';
+      $('historyNotice').textContent = sentNotice;
+      setTimeout(() => { if ($('historyNotice').textContent === sentNotice) $('historyNotice').textContent = ''; }, 2000);
+      setTimeout(() => { if (historyState.open) fetchHistoryPage(true, true); }, 500);
     } else {
       $('historyNotice').className = 'notice err';
       $('historyNotice').textContent = res.error || '发送失败';
@@ -995,7 +1564,7 @@ async function sendFromHistory() {
   } catch (e) {
     if (e.message !== 'unauthorized') {
       $('historyNotice').className = 'notice err';
-      $('historyNotice').textContent = '网络错误，发送失败';
+      if (requestEpoch === historyState.epoch) $('historyNotice').textContent = '未能确认发送结果，请检查原会话';
     }
   } finally {
     historyState.sending = false;
@@ -1011,7 +1580,7 @@ async function sendMessage(taskId, targetId) {
   noticeMap.delete(taskId);
   render();
   try {
-    const res = await api('/api/send', { method: 'POST', body: JSON.stringify({ targetId, text }) });
+    const res = await api('/api/send', { method: 'POST', body: JSON.stringify({ taskID: taskId, targetId, text }) });
     if (res.ok) {
       draftCache.set(taskId, '');
       noticeMap.set(taskId, { text: '已发送到 iTerm2', err: false });
@@ -1029,6 +1598,29 @@ async function sendMessage(taskId, targetId) {
 }
 
 document.addEventListener('click', async e => {
+  const pinBtn = e.target.closest('[data-pin-open]');
+  if (pinBtn) { e.preventDefault(); openPinSheet(pinBtn.dataset.pinOpen); return; }
+  if (e.target.closest('#pinConfirmBtn')) { e.preventDefault(); await submitPinChange(); return; }
+  if (e.target.closest('#pinCancelBtn') || e.target === $('pinBackdrop')) { e.preventDefault(); closePinSheet(); return; }
+
+  const modelBtn = e.target.closest('[data-model-open]');
+  if (modelBtn) { e.preventDefault(); openModelSheet(modelBtn.dataset.modelOpen); return; }
+  const modelPick = e.target.closest('[data-model-pick]');
+  if (modelPick) { e.preventDefault(); await pickModelOption(modelPick.dataset.modelPick); return; }
+  const reasoningPick = e.target.closest('[data-reasoning-pick]');
+  if (reasoningPick && modelSheetSelected) { e.preventDefault(); await submitModelSwitch(modelSheetSelected.id, reasoningPick.dataset.reasoningPick); return; }
+  if (e.target.closest('#modelBackBtn')) {
+    e.preventDefault();
+    if (!modelBusy) {
+      modelSheetSelected = null;
+      $('modelSheetError').textContent = '';
+      const task = (snapshot.tasks || []).find(t => t.id === modelSheetTaskId);
+      if (task) renderModelList(task, modelSheetItems);
+    }
+    return;
+  }
+  if (e.target.closest('#modelCancelBtn') || e.target === $('modelBackdrop')) { e.preventDefault(); closeModelSheet(); return; }
+
   const copyBtn = e.target.closest('[data-copy-code]');
   if (copyBtn) {
     const codeEl = copyBtn.closest('.md-pre-wrap')?.querySelector('pre code');
@@ -1112,12 +1704,51 @@ document.addEventListener('click', async e => {
     render();
     try {
       await api('/api/approve', { method: 'POST', body: JSON.stringify({ requestId, choice }) });
+      if (window.AndroidDashboard?.onApprovalSubmitted) window.AndroidDashboard.onApprovalSubmitted();
       await fetchSnapshot(true);
     } finally {
       busyApprove.delete(requestId);
       render();
     }
   }
+});
+
+document.addEventListener('pointerdown', e => {
+  const card = e.target.closest('section.card[data-pin-task]');
+  if (!card || e.button !== 0 || e.target.closest('button, a, input, textarea, select, pre, .replies-list')) return;
+  pinPress = { x: e.clientX, y: e.clientY, taskId: card.dataset.pinTask, timer: null };
+  pinPress.timer = setTimeout(() => {
+    const taskId = pinPress?.taskId;
+    pinPress = null;
+    if (taskId) openPinSheet(taskId);
+  }, 500);
+});
+
+document.addEventListener('pointermove', e => {
+  if (!pinPress) return;
+  if (Math.abs(e.clientX - pinPress.x) > 10 || Math.abs(e.clientY - pinPress.y) > 10) {
+    clearTimeout(pinPress.timer);
+    pinPress = null;
+  }
+});
+
+for (const eventName of ['pointerup', 'pointercancel']) {
+  document.addEventListener(eventName, () => {
+    if (pinPress) clearTimeout(pinPress.timer);
+    pinPress = null;
+  });
+}
+
+document.addEventListener('contextmenu', e => {
+  const card = e.target.closest('section.card[data-pin-task]');
+  if (!card || e.target.closest('button, a, input, textarea, select')) return;
+  e.preventDefault();
+  openPinSheet(card.dataset.pinTask);
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && pinSheetTaskId) closePinSheet();
+  if (e.key === 'Escape' && modelSheetTaskId) closeModelSheet();
 });
 
 document.addEventListener('input', e => {
@@ -1146,7 +1777,52 @@ $('historyStream').addEventListener('scroll', () => {
   }
 });
 
-$('refreshBtn').onclick = () => fetchSnapshot(true, true);
+function updateApprovalStickyBar() {
+  const bar = $('approvalStickyBar');
+  if (!bar) return;
+  const tasks = snapshot.tasks || [];
+  const total = tasks.reduce((sum, t) => sum + ((t.approvals || []).length), 0);
+  if (!total || historyState.open) {
+    bar.classList.remove('show');
+    return;
+  }
+  const visibleTasks = tasks.filter(t =>
+    (stateFilter === '全部' || t.state === stateFilter) && (!channelFilter || t.channel === channelFilter)
+  );
+  const visibleTotal = visibleTasks.reduce((sum, t) => sum + ((t.approvals || []).length), 0);
+  const hiddenByFilter = visibleTotal < total;
+  let sectionOffscreen = false;
+  const anchor = $('approvalSection');
+  if (anchor) {
+    const rect = anchor.getBoundingClientRect();
+    sectionOffscreen = rect.bottom < 0 || rect.top > window.innerHeight - 60;
+  }
+  const shouldShow = hiddenByFilter || sectionOffscreen;
+  bar.classList.toggle('show', shouldShow);
+  if (shouldShow) {
+    $('approvalStickyText').textContent = hiddenByFilter
+      ? `⚠️ 有 ${total} 笔待审批（当前筛选已隐藏）`
+      : `⚠️ 有 ${total} 笔待审批`;
+  }
+}
+
+$('approvalJumpBtn').onclick = () => {
+  if (stateFilter !== '全部' || channelFilter !== null) {
+    stateFilter = '全部';
+    channelFilter = null;
+    render();
+  }
+  const anchor = $('approvalSection') || document.querySelector('.card.wait');
+  if (anchor) anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  else window.scrollTo({ top: 0, behavior: 'smooth' });
+  setTimeout(updateApprovalStickyBar, 350);
+};
+window.addEventListener('scroll', updateApprovalStickyBar, { passive: true });
+
+$('refreshBtn').onclick = () => {
+  fetchSnapshot(true, true);
+  if (historyState.open) fetchHistoryPage(true);
+};
 $('retryBtn').onclick = () => fetchSnapshot(true, true);
 $('sleepBtn').onclick = () => {
   const panel = $('sleepPanel');
@@ -1191,12 +1867,46 @@ $('tokenSave').onclick = () => {
 };
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) fetchSnapshot(true);
+  if (!document.hidden) {
+    fetchSnapshot(true);
+    if (historyState.open) fetchHistoryPage(true, true);
+  }
 });
-window.addEventListener('focus', () => fetchSnapshot(true));
+window.addEventListener('focus', () => {
+  fetchSnapshot(true);
+  if (historyState.open) fetchHistoryPage(true, true);
+});
 
-fetchSnapshot(true);
-setInterval(() => { if (!document.hidden) fetchSnapshot(false); }, 3000);
+async function exchangePairCode() {
+  if (!pairCode) return true;
+  try {
+    const res = await fetch('/api/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: pairCode })
+    });
+    const data = res.ok ? await res.json() : null;
+    if (!data || !data.token) {
+      showAuth('配对链接已失效，请在 Mac 端重新拷贝访问地址。');
+      return false;
+    }
+    token = String(data.token).trim();
+    localStorage.setItem(STORE_KEY, token);
+    return true;
+  } catch (e) {
+    showAuth('网络错误，无法完成配对。');
+    return false;
+  }
+}
+
+(async function boot() {
+  if (await exchangePairCode()) fetchSnapshot(true);
+})();
+setInterval(() => {
+  if (document.hidden) return;
+  fetchSnapshot(false);
+  if (historyState.open) fetchHistoryPage(true, true);
+}, 3000);
 </script>
 </body>
 </html>
