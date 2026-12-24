@@ -1,4 +1,4 @@
-// swiftc -parse-as-library DataCollector.swift PermissionBridge.swift Tests/CollectorTests.swift -o /tmp/observer-tests
+// swiftc -parse-as-library DataCollector.swift CodexRecovery.swift PermissionBridge.swift PinnedSessionsStore.swift Tests/CollectorTests.swift -o /tmp/observer-tests
 import Foundation
 import SQLite3
 
@@ -16,19 +16,31 @@ struct CollectorTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         try transcript(dir)
         try database(dir)
+        try historyCatalog(dir.appendingPathComponent("catalog"))
+        try longSessionHeaders(dir.appendingPathComponent("headers"))
+        try codexPagedHistory(dir.appendingPathComponent("paged"))
         try openCode(dir)
         try openCodeChanges(dir.appendingPathComponent("events"))
         try piRuntime(dir)
-        ghosttyTabs()
+        try foregroundBindings(dir)
+        piForegroundHelpers()
+        try piStalePinnedSession()
         try ghosttyOwnership(dir)
         ghosttyApprovals()
         approvals()
         try openCodeApprovals()
         try piApprovals()
+        try panelSocketRecovery()
+        try largeApprovals()
         try piApprovalRecovery()
         try sessionDiscovery()
         try recentReplies(dir)
+        sharedCodexBindings()
+        try codexDisplayContinuity()
+        try recoveryGuards()
+        try pinnedSessions()
         commands()
+        try modelSwitching(dir)
         print("Collector tests passed")
     }
 
@@ -69,6 +81,133 @@ struct CollectorTests {
         precondition(messages() == ["替换后的新记录"])
         try Data("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"问题\"}]}}\n".utf8).write(to: file)
         precondition(DataCollector.extractRecentUserMessages(from: file.path, isCodex: false, sid: "other") == ["问题"])
+    }
+
+    static func historyCatalog(_ home: URL) throws {
+        let fm = FileManager.default
+        func put(_ path: String, _ data: String) throws {
+            let file = home.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(data.utf8).write(to: file)
+        }
+        func database(_ path: String, _ sql: String) throws {
+            try put(path, "")
+            var db: OpaquePointer?
+            precondition(sqlite3_open(home.appendingPathComponent(path).path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        precondition(DataCollector.historyIndex(home: home).isEmpty)
+        try database(".codex/state_5.sqlite", """
+            CREATE TABLE threads(id, cwd, name, title, updated_at, archived, source, thread_source, agent_role, attached_thread_parent_id, rollout_path);
+            INSERT INTO threads VALUES ('old','/p','Legacy','','120',1,'vscode',NULL,NULL,NULL,'old.jsonl'),
+              ('new','/p',NULL,'New',130,0,'cli','user',NULL,NULL,'new.jsonl'),
+              ('child','/p','','',99,0,'cli','subagent',NULL,NULL,'child.jsonl'),
+              ('side','/p','','',99,0,'vscode','tui_side_chat',NULL,'old','side.jsonl'),
+              ('internal','/p','','',99,0,'exec','user',NULL,NULL,'tmp.jsonl');
+            """)
+        try database(".local/share/opencode/opencode.db", """
+            CREATE TABLE session_v2(id, directory, title, time_updated, time_archived, parent_id);
+            INSERT INTO session_v2 VALUES ('ses_old','/p','Archived',110000,111000,NULL),
+              ('ses_child','/p','child',140000,NULL,'ses_old');
+            """)
+        try put(".pi/agent/sessions/a/date_abc.jsonl", #"{"type":"session","id":"abc","cwd":"/project-x"}"#)
+        try put(".pi/agent/sessions/a/date_bad.jsonl", #"{"type":"session","id":"wrong"}"#)
+        try put(".claude/projects/z/abc.jsonl", #"{"type":"user","sessionId":"abc","cwd":"/project-y","message":{"content":"not in catalog"}}"#)
+        try put(".claude/projects/z/agent-x.jsonl", #"{"type":"user","sessionId":"agent-x","isSidechain":true}"#)
+        try put(".claude/projects/z/subagents/nested.jsonl", #"{"type":"user","sessionId":"nested"}"#)
+        let all = DataCollector.historyIndex(home: home)
+        precondition(Set(all.map(\.id)) == ["pi:abc", "claude:abc", "codex:old", "codex:new", "opencode:ses_old"])
+        precondition(all.filter(\.archived).count == 2)
+        precondition(!all.contains { $0.title.contains("not in catalog") })
+        precondition(all.filter { $0.matches(kind: "pi", query: "PROJECT-X", since: 0) }.count == 1)
+        precondition(all.filter { $0.matches(kind: "codex", query: "", since: 121000) }.map(\.id) == ["codex:new"])
+        precondition(!DataCollector.validHistoryKey("unknown", "abc"))
+        precondition(!DataCollector.validHistoryKey("claude", "../abc"))
+        precondition(DataCollector.validHistoryKey("opencode", "ses_a-b"))
+    }
+
+    static func longSessionHeaders(_ home: URL) throws {
+        let fm = FileManager.default
+        let dir = home.appendingPathComponent(".claude/projects/p")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let long = String(repeating: "长", count: 680_000)
+        func record(_ id: String, _ padding: String, child: Bool = false) -> String {
+            #"{"type":"user","message":{"content":"\#(padding)"},"isSidechain":\#(child),"sessionId":"\#(id)","cwd":"/example"}"#
+        }
+        func save(_ name: String, _ text: String) throws {
+            try Data(text.utf8).write(to: dir.appendingPathComponent(name + ".jsonl"))
+        }
+        try save("large",record("large",long) + "\n" + #"{"type":"custom-title","customTitle":"人工标题"}"#)
+        try save("noNewline",record("noNewline",long))
+        try save("mismatch",record("another",long))
+        try save("child",record("child",long,child:true))
+        try save("truncated",String(record("truncated",long).dropLast()))
+        try save("recover",String(repeating:"z",count:8*1024*1024+1) + "\n" + record("recover","ok"))
+        let all = DataCollector.historyIndex(home:home)
+        precondition(Set(all.map(\.sessionId)) == ["large","noNewline","recover"])
+        precondition(all.first(where: { $0.sessionId=="large" })?.title == "人工标题")
+    }
+
+    static func codexPagedHistory(_ home: URL) throws {
+        let dir = home.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let rollout = dir.appendingPathComponent("rollout.jsonl")
+        try Data(#"{"type":"event_msg","payload":{"type":"agent_message","message":"legacy-only"}}"#.utf8)
+            .write(to: rollout)
+        func exec(_ file: String, _ sql: String) {
+            var db: OpaquePointer?
+            precondition(sqlite3_open(dir.appendingPathComponent(file).path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        let path = rollout.path.replacingOccurrences(of: "'", with: "''")
+        exec("state_5.sqlite", """
+            CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,history_mode TEXT);
+            INSERT INTO threads VALUES ('both','\(path)','paginated'),('old','\(path)','legacy'),
+              ('missing','\(path).gone','paginated'),('fallback','\(path)','paginated'),
+              ('empty','\(path).gone','paginated'),('no-path',NULL,'paginated');
+            """)
+        func read(_ id:String, _ before:Int = 0, _ replies:Bool = false) -> DataCollector.SessionHistoryPage {
+            DataCollector.codexHistory(home:home,sessionId:id,before:before,limit:2,repliesOnly:replies)
+        }
+        precondition(read("both").messages.map(\.text)==["legacy-only"])
+        precondition(!FileManager.default.fileExists(atPath:dir.appendingPathComponent("thread_history_1.sqlite").path))
+        exec("thread_history_1.sqlite", """
+            CREATE TABLE thread_items(thread_id TEXT,rollout_ordinal INTEGER,item_type TEXT,item_json TEXT);
+            CREATE UNIQUE INDEX item_order ON thread_items(thread_id,rollout_ordinal);
+            INSERT INTO thread_items VALUES
+              ('both',20,'userMessage','{"type":"userMessage","content":[{"type":"text","text":"second question"}]}'),
+              ('both',21,'agentMessage','{"type":"agentMessage","text":"same reply"}'),
+              ('both',22,'agentMessage','{"type":"agentMessage","text":"same reply"}'),
+              ('both',23,'agentMessage','invalid'),
+              ('both',24,'reasoning','{"type":"reasoning","text":"hidden"}'),
+              ('both',25,'userMessage','{"type":"userMessage","content":[{"type":"localImage","path":"private"}]}'),
+              ('both',11,'agentMessage','{"type":"agentMessage","text":"first answer"}'),
+              ('both',10,'userMessage','{"type":"userMessage","content":[{"type":"text","text":"first"},{"type":"text","text":"question"}]}'),
+              ('other',26,'agentMessage','{"type":"agentMessage","text":"foreign"}'),
+              ('old',2,'agentMessage','{"type":"agentMessage","text":"not canonical"}'),
+              ('no-path',3,'agentMessage','{"type":"agentMessage","text":"without file"}'),
+              ('missing',1,'userMessage','{"type":"userMessage","content":[{"type":"text","text":"db question"}]}'),
+              ('missing',2,'agentMessage','{"type":"agentMessage","text":"db answer"}');
+            """)
+        let latest=read("both")
+        precondition(latest.messages.map(\.text)==["same reply","same reply"] && latest.nextBefore==2 && latest.hasMore)
+        let previous=read("both",latest.nextBefore)
+        precondition(previous.messages.map(\.text)==["first answer","second question"] && previous.hasMore)
+        let oldest=read("both",previous.nextBefore)
+        precondition(oldest.messages.map(\.text)==["first question"] && !oldest.hasMore)
+        precondition(read("both",oldest.nextBefore).messages.isEmpty)
+        precondition(read("both",Int.max).messages.isEmpty)
+        precondition(read("old").messages.map(\.text)==["legacy-only"])
+        precondition(read("fallback").messages.map(\.text)==["legacy-only"])
+        precondition(read("no-path").messages.map(\.text)==["without file"])
+        precondition(read("missing").messages.map(\.role)==["user","assistant"])
+        precondition(read("missing",0,true).messages.map(\.text)==["db answer"])
+        precondition(read("empty").messages.isEmpty && read("other").messages.isEmpty)
+        precondition(read("../other").messages.isEmpty)
+        exec("state_5.sqlite","ALTER TABLE threads RENAME TO newer; CREATE TABLE threads AS SELECT id,rollout_path FROM newer;")
+        precondition(read("old").messages.map(\.text)==["legacy-only"])
     }
 
     static func database(_ dir: URL) throws {
@@ -200,6 +339,7 @@ struct CollectorTests {
         bridge.publishSessions(DataCollector.uniqueApprovalSessions(in: [task]))
         bridge.start { [weak bridge] in
             guard let bridge, let request = bridge.pendingRequests().first else { return }
+            precondition(bridge.quietGeneration == nil)
             precondition(request.session == session && !request.canAllowSimilar)
             precondition(request.details.contains("per_test") && request.details.contains("ses_child"))
             precondition(DataCollector.applyingApprovals([request], to: [task]).first?.approvals == [request])
@@ -280,6 +420,128 @@ struct CollectorTests {
         let invalid = Data(#"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"Shell","operation":"git push"},"permission_suggestions":[{}]}"#.utf8)
         precondition(PermissionBridge.makeRequest(invalid, client: .pi) == nil)
         precondition(request.flatMap { PermissionBridge.hookOutput(for: .allowSimilar, request: $0) } == nil)
+
+        let roValid = Data(#"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /Users/tester/docs\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /Users/tester"}],"behavior":"allow"}]}"#.utf8)
+        let roReq = PermissionBridge.makeRequest(roValid, client: .pi)
+        precondition(roReq?.canAllowSimilar == true && roReq?.allowSimilarSummary?.contains("只读查询 /Users/tester") == true)
+        for bad in [
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /"}],"behavior":"allow"}]}"#,
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /etc\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /etc"}],"behavior":"allow"}]}"#,
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"cat /Users/tester/.ssh/config\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /Users/tester/.ssh"}],"behavior":"allow"}]}"#,
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /Users/tester/Library\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /Users/tester/Library"}],"behavior":"allow"}]}"#,
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /Users/tester\\ngit push\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /Users/tester"}],"behavior":"allow"}]}"#,
+            #"{"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"bash","tool_input":{"risk":"只读 Shell 查询","operation":"{\"command\":\"ls /Users/tester/../etc\"}"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"bash","ruleContent":"本任务同目标 只读查询 /Users/tester/../etc"}],"behavior":"allow"}]}"#
+        ] {
+            precondition(PermissionBridge.makeRequest(Data(bad.utf8), client: .pi) == nil, bad)
+        }
+    }
+
+    static func panelSocketRecovery() throws {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bridge = PermissionBridge(root: root)
+        let path = root.appendingPathComponent("panel.sock")
+        bridge.start {} onMissingSession: { done in done() }
+        precondition(bridge.checkPanel(pid: getpid()))
+        for item in [path, root] {
+            try FileManager.default.removeItem(at: item)
+            precondition(!bridge.checkPanel(pid: getpid()))
+            bridge.publishTasks([])
+            for _ in 0..<100 {
+                if bridge.checkPanel(pid: getpid()) { break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            precondition(bridge.checkPanel(pid: getpid()))
+            precondition(bridge.pendingRequests().isEmpty)
+        }
+        try FileManager.default.removeItem(at: path)
+        try Data("unrelated".utf8).write(to: path)
+        bridge.publishTasks([])
+        precondition((try? Data(contentsOf: path)) == Data("unrelated".utf8))
+        print("PASS panel socket and cache recovery; retained foreign file")
+    }
+
+    static func largeApprovals() throws {
+        let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bridge = PermissionBridge(root: root)
+        bridge.publishSessions([ApprovalSession(client: .codex, id: "large")])
+        bridge.start {} onMissingSession: { done in done() }
+
+        func startHook(_ data: Data) throws -> (Process, Pipe) {
+            let hook = Process(), input = Pipe(), output = Pipe()
+            hook.executableURL = Bundle.main.executableURL
+            hook.arguments = ["--test-hook", root.path]
+            hook.standardInput = input
+            hook.standardOutput = output
+            try hook.run()
+            input.fileHandleForWriting.write(data)
+            input.fileHandleForWriting.closeFile()
+            return (hook, output)
+        }
+        func waitForRequest() -> PendingApproval? {
+            for _ in 0..<300 {
+                if let request = bridge.pendingRequests().first { return request }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return nil
+        }
+        func waitForFileRemoval(_ url: URL) {
+            for _ in 0..<100 where FileManager.default.fileExists(atPath: url.path) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            precondition(!FileManager.default.fileExists(atPath: url.path))
+        }
+        func behavior(_ output: Pipe) -> String? {
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let hook = json?["hookSpecificOutput"] as? [String: Any]
+            let decision = hook?["decision"] as? [String: Any]
+            return decision?["behavior"] as? String
+        }
+
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest", "session_id": "large", "cwd": "/tmp",
+            "tool_name": "Bash",
+            "tool_input": ["command": "begin-" + String(repeating: "中", count: 6000) + "-end"],
+        ])
+        precondition(payload.count > 16 * 1024)
+
+        // The full request is visible, but a changed file cannot be approved.
+        let approved = try startHook(payload)
+        let request = waitForRequest()!
+        precondition(request.details.contains("begin-") && request.details.contains("-end"))
+        precondition(request.detailsReference?.bytes == payload.count)
+        precondition(request.detailsReference?.sha256.count == 64)
+        let file = PermissionBridge.largeRequestURL(root: root, id: request.id)
+        let storedPayload = try Data(contentsOf: file)
+        precondition(storedPayload == payload)
+        try Data("tampered".utf8).write(to: file)
+        precondition(!bridge.submit(.allow, for: request))
+        try payload.write(to: file)
+        precondition(bridge.submit(.allow, for: request))
+        approved.0.waitUntilExit()
+        precondition(behavior(approved.1) == "allow")
+        waitForFileRemoval(file)
+
+        // Cancelling the hook also removes its private payload.
+        let cancelled = try startHook(payload)
+        let cancelledRequest = waitForRequest()!
+        let cancelledFile = PermissionBridge.largeRequestURL(root: root, id: cancelledRequest.id)
+        cancelled.0.terminate()
+        cancelled.0.waitUntilExit()
+        waitForFileRemoval(cancelledFile)
+
+        // An excessive request is explicitly denied instead of waiting in a terminal.
+        let oversized = try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest", "session_id": "large", "cwd": "/tmp",
+            "tool_name": "Bash",
+            "tool_input": ["command": String(repeating: "x", count: 4 * 1024 * 1024)],
+        ])
+        let denied = try startHook(oversized)
+        denied.0.waitUntilExit()
+        precondition(behavior(denied.1) == "deny")
+        precondition(bridge.pendingRequests().isEmpty)
     }
 
     static func piApprovalRecovery() throws {
@@ -397,32 +659,47 @@ struct CollectorTests {
         }
     }
 
-    static func ghosttyTabs() {
-        func agent(_ pid: pid_t, _ title: String, tty: String? = nil) -> DataCollector.GhosttyTTYAgent {
-            DataCollector.GhosttyTTYAgent(pid: pid, tty: tty ?? "ttys\(pid)", agentKind: "codex",
-                                          sessionId: "session-\(pid)", baseTitle: title, cwd: "/same", runState: nil)
+    static func foregroundBindings(_ dir: URL) throws {
+        typealias Meta = DataCollector.ClaudeSessionMeta
+        let pid = getpid()
+        func meta(_ sid: String, bg: String? = nil, parked: String? = nil) -> Meta {
+            Meta(pid: bg == nil ? pid : pid+1, sessionId: sid, cwd: "/same", name: "same",
+                 kind: bg == nil ? "interactive" : "bg", status: "idle", jobId: bg, parkedJobId: parked)
         }
-        func tab(_ id: String, _ name: String, cwd: String = "/same") -> DataCollector.GhosttyTab {
-            DataCollector.GhosttyTab(winIdx: 1, tabIdx: 1, terminalId: id, name: name, workingDirectory: cwd)
+        func resolve(_ entries: [Meta]) -> String? {
+            DataCollector.nativeSession(kind: "claude", pid: pid, target: "a", runtime: nil, claude: entries)
         }
-        var matcher = DataCollector.GhosttyMatcher()
-        let a = agent(11, "project"), b = agent(22, "project")
-        let tabs = [tab("a", "⮱ project"), tab("b", "⮰ project")]
-        precondition(matcher.match([a, b], to: tabs).isEmpty)
-        precondition(matcher.match([a, b], to: [tabs[0]]).isEmpty)
-        precondition(matcher.match([a], to: tabs).isEmpty)
-        precondition(matcher.match([a], to: [tab("other", "⮱ project", cwd: "/other")]).isEmpty)
-        precondition(matcher.match([a], to: [tabs[0], tabs[0]]).isEmpty)
-        precondition(matcher.match([a], to: [tab("conflict", "⮱ another")]).isEmpty)
-        let exact = matcher.match([b, agent(11, "other")], to: [tabs[1], tab("a", "⮥ other")])
-        precondition(exact[11]?.terminalId == "a" && exact[22]?.terminalId == "b")
-        let reordered = matcher.match([a, b], to: tabs.reversed())
-        precondition(reordered[11]?.terminalId == "a" && reordered[22]?.terminalId == "b")
-        let recycled = matcher.match([agent(11, "project", tty: "ttys0"), agent(33, "project")], to: tabs)
-        precondition(recycled.isEmpty)
-        precondition(matcher.match([a], to: [tabs[0]])[11]?.terminalId == "a")
-        precondition(matcher.match([], to: tabs).isEmpty)
-        precondition(matcher.match([a, b], to: tabs).isEmpty)
+        let front = meta("front", parked: "job"), bg = meta("managed", bg: "job")
+        precondition(resolve([meta("direct")]) == "direct")
+        precondition(resolve([front]) == nil)
+        precondition(resolve([front, bg]) == "managed")
+        precondition(resolve([front, bg, meta("other", bg: "job")]) == nil)
+        precondition(resolve([front, meta("foreign", bg: "unrelated")]) == nil)
+        let root = DataCollector.AgentRuntime.directory(home: dir)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for kind in ["pi", "opencode"] {
+            let file = root.appendingPathComponent("\(kind)-\(pid).json")
+            try Data(#"{"sessionID":"ses_test","state":"done","version":2,"epoch":"v2","terminalID":"target"}"#.utf8).write(to: file)
+            let runtime = DataCollector.AgentRuntime.read(pid: pid, home: dir, pi: kind == "pi")
+            for target in ["target", "other"] {
+                let sid = DataCollector.nativeSession(kind: kind, pid: pid, target: target, runtime: runtime, claude: [])
+                precondition(sid == (target == "target" ? "ses_test" : nil))
+            }
+            try Data(#"{"sessionID":"legacy","state":"idle"}"#.utf8).write(to: file)
+            let legacy = DataCollector.AgentRuntime.read(pid: pid, home: dir, pi: kind == "pi")
+            precondition(legacy?.sessionID == "legacy")
+            precondition(DataCollector.nativeSession(kind: kind, pid: pid, target: "target", runtime: legacy, claude: []) == nil)
+            for sample in [
+                #"{"sessionID":"ses_test","state":"idle","version":2,"epoch":"v2"}"#,
+                #"{"sessionID":"ses_test","state":"idle","version":2,"terminalID":"target"}"#,
+                #"{"sessionID":"ses_test","state":"idle","terminalID":"target","epoch":"v2"}"#,
+                #"{"sessionID":"ses_test","state":"idle","version":3,"terminalID":"target","epoch":"v3"}"#
+            ] {
+                try Data(sample.utf8).write(to: file, options: .atomic)
+                let unverified = DataCollector.AgentRuntime.read(pid: pid, home: dir, pi: kind == "pi")
+                precondition(DataCollector.nativeSession(kind: kind, pid: pid, target: "target", runtime: unverified, claude: []) == nil)
+            }
+        }
     }
 
     static func ghosttyOwnership(_ dir: URL) throws {
@@ -522,6 +799,353 @@ struct CollectorTests {
         precondition(ocP2.messages.map(\.text) == ["OC-1", "OC-2a\nOC-2b"] && !ocP2.hasMore)
     }
 
+    static func codexDisplayContinuity() throws {
+        let sid = UUID().uuidString, otherSID = UUID().uuidString, target = UUID().uuidString
+        let stem = "iterm-\(target):codex:42:100"
+        func verified(_ sessionID: String) -> AgentTaskItem {
+            AgentTaskItem(
+                id: "\(stem):\(sessionID):lease:old", sessionId: sessionID, channel: .codex,
+                modelName: "model", reasoningEffort: "high", tabLabel: "Tab 2 · old",
+                title: "原任务", detail: "Codex 执行中", state: .done,
+                terminalApp: .iterm2, terminalTargetId: target, orphanPid: nil,
+                approvalSession: ApprovalSession(client: .codex, id: sessionID), agentKind: "codex"
+            )
+        }
+        func unidentified() -> AgentTaskItem {
+            AgentTaskItem(
+                id: "\(stem)::", sessionId: "", channel: .codex, modelName: "", reasoningEffort: "",
+                tabLabel: "Tab 2 · codex", title: "未确认当前会话", detail: "远程操作暂停。可从全部历史会话中查找记录。",
+                state: .running, terminalApp: .iterm2, terminalTargetId: nil, orphanPid: nil, agentKind: "codex"
+            )
+        }
+        let previous = verified(sid)
+        let merged = DataCollector.codexDisplayOnly(unidentified(), previousTasks: [previous], processStem: stem, targetId: target)
+        precondition(merged.sessionId == sid && merged.title == previous.title && merged.tabLabel == unidentified().tabLabel)
+        precondition(merged.state == .running && merged.detail == DataCollector.codexSyncInterruptedDetail)
+        precondition(merged.terminalTargetId == nil && merged.approvalSession == nil && merged.approvals.isEmpty)
+        precondition(PermissionBridge.routes([merged]).isEmpty && DataCollector.uniqueApprovalSessions(in: [merged]).isEmpty)
+
+        // A later sample may retain display identity, but never acquire a route from the carried card.
+        let carried = DataCollector.codexDisplayOnly(unidentified(), previousTasks: [merged], processStem: stem, targetId: target)
+        precondition(carried.sessionId == sid && carried.terminalTargetId == nil && carried.approvalSession == nil)
+        let changedProcess = DataCollector.codexDisplayOnly(unidentified(), previousTasks: [previous], processStem: stem + "x", targetId: target)
+        let changedTarget = DataCollector.codexDisplayOnly(unidentified(), previousTasks: [previous], processStem: stem, targetId: UUID().uuidString)
+        precondition(changedProcess.sessionId.isEmpty && changedTarget.sessionId.isEmpty)
+        var unverified = previous
+        unverified.terminalTargetId = nil
+        unverified.approvalSession = nil
+        precondition(DataCollector.codexDisplayOnly(unidentified(), previousTasks: [unverified], processStem: stem, targetId: target).sessionId.isEmpty)
+        precondition(DataCollector.codexDisplayOnly(unidentified(), previousTasks: [previous, verified(otherSID)], processStem: stem, targetId: target).sessionId.isEmpty)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PinnedSessionsStore(fileURL: dir.appendingPathComponent("pins.json"))
+        precondition(store.setPinned(previous, true).saved)
+        let cards = store.merging([merged])
+        precondition(cards.count == 1 && cards[0].id == merged.id && !cards[0].id.hasPrefix("pinned-"))
+        precondition(store.merging([carried]).count == 1)
+        precondition(store.merging([previous]).count == 1)
+    }
+
+    static func recoveryGuards() throws {
+        typealias R = CodexRecovery
+        let sid = UUID().uuidString, tab = UUID().uuidString, other = UUID().uuidString
+        let view = R.View(pid:getpid(),slot:2,terminalID:tab,tty:"/dev/ttys016",instance:"instance",
+                          sessionID:sid,epoch:"old",publisher:getpid())
+        let profile = Data("[tui]\nstatus_line_provider = { server = \"claude_statusline\", tool = \"statusline_2\" }\n".utf8)
+        precondition(R.validProfile(profile, slot:2) && !R.validProfile(profile, slot:1))
+        precondition(!R.validProfile(profile + Data("extra = 1\n".utf8),slot:2))
+        func context(active: Bool = false, focused: String? = nil, tmux: Bool = false,
+                     panes: Int = 1, state: String = "idle", turn: Bool = false, bg: Int = 0, duplicate: Bool = false) throws -> Bool {
+            let status: [String:Any] = ["status":state, "turn_open":turn, "background_tasks":bg]
+            let row: [String:Any] = ["id":tab,"tty":view.tty,"is_tmux":tmux,"window_id":"window","tab_id":"two",
+                                     "rows":40,"cols":120,"formatted":String(decoding:try JSONSerialization.data(withJSONObject:status),as:UTF8.self)]
+            let list = String(decoding:try JSONSerialization.data(withJSONObject:duplicate ? [row,row]:[row]),as:UTF8.self)
+            let tabs: [[String:Any]] = [["window_id":"window","id":"two","is_active":active,"sessions":panes]]
+            return R.background(list,tabs:tabs,focus:"Current tab: one\nCurrent session: \(focused ?? other)",view:view,profile:profile) != nil
+        }
+        let normal = try context()
+        precondition(normal)
+        let rejected = try [context(active:true),context(focused:tab),context(focused:""),context(tmux:true),
+                            context(panes:2),context(state:"waiting"),context(state:"working"),context(turn:true),
+                            context(bg:1),context(duplicate:true)]
+        precondition(!rejected.contains(true))
+        let warning = "Status line timed out · /statusline"
+        let idle = "› Ask Codex to do anything\n\(warning)\n← for agents · ? for shortcuts"
+        let idleOneWarn = "› Ask Codex to do anything\n\(warning)\n← for agents · ? for shortcuts   ⚠ 1 warning · f2 to view"
+        let idleMultiWarn = "› Ask Codex to do anything\n\(warning)\n← for agents · ? for shortcuts        ⚠ 2 warnings · f2 to view"
+        let idleNulCells = "›\u{0}Ask Codex to do anything\n\u{0}Status\u{0}line\u{0}timed\u{0}out\u{0}·\u{0}/statusline\n\u{0}←\u{0}for\u{0}agents\u{0}·\u{0}?\u{0}for\u{0}shortcuts\u{0}\u{0}\u{0}⚠\u{0}2 warnings\u{0}·\u{0}f2\u{0}to\u{0}view"
+        precondition(R.matches(.idle, text: idleOneWarn, sid: sid, slot: 2))
+        precondition(R.matches(.idle, text: idleMultiWarn, sid: sid, slot: 2))
+        precondition(R.matches(.idle, text: idleNulCells, sid: sid, slot: 2))
+        precondition(!R.matches(.idle, text: idleNulCells.replacingOccurrences(of: "Ask Codex to do anything", with: "draft"), sid: sid, slot: 2))
+        precondition(!R.matches(.idle, text: "› Ask Codex to do anything\n\(warning)\n← for agents · ? for shortcuts   ⚠ 0 warnings · f2 to view", sid: sid, slot: 2))
+        let status = "› /status   show current session configuration and token usage\n› /status\n" + warning
+        let header = ">_ Session status     v0.177.4\nOverview   Configuration   Session\n"
+        let footer = "\n←/→ tabs · ↑/↓/j/k select · c copy all · esc close"
+        let upgradedHeader = header.replacingOccurrences(of: "v0.177.4", with: "v0.180.0")
+        precondition(R.matches(.overview, text: upgradedHeader+"Server: Local"+footer, sid: sid, slot: 2))
+        for invalidHeader in [
+            header.replacingOccurrences(of: "v0.177.4", with: "v0.180"),
+            header.replacingOccurrences(of: "v0.177.4", with: "v0.180.0-extra"),
+            header.replacingOccurrences(of: "v0.177.4", with: "v0.180.0 extra"),
+            header.replacingOccurrences(of: ">_ Session status", with: "Session status")
+        ] {
+            precondition(!R.matches(.overview, text: invalidHeader+"Server: Local"+footer, sid: sid, slot: 2))
+        }
+        let selector = "Configure Status Line\n› Choose a status line provider\nenter select · esc back"
+        let provider = "Select a status line provider\n› 1. Claude-style statusline (current)  claude_statusline / statusline_2\n2. Default status line\nenter select · esc back"
+        let frames = [idle,status,header+"Server: Local"+footer,header+"Directory: test"+footer,
+                      header+"Session: "+sid+footer,idle,
+                      "› /statusline  configure which items appear in the status line\n› /statusline\n"+warning,
+                      selector,provider,selector]
+        let keys = ["/status","\r","\u{1b}[C","\u{1b}[C","\u{1b}","/statusline","\r","\r","\r","\u{1b}"]
+        func run(_ samples: [String], missing: Int? = nil, changed: Int? = nil, stop: Int? = nil) -> [String] {
+            var reads = 0, actions: [String] = []
+            let result = R.run(sid:sid,slot:2,sample:{
+                defer { reads += 1 }
+                if reads == missing { return nil }
+                return samples[reads / 2] + (reads == changed ? "!" : "")
+            }, write:{ key in
+                guard actions.count != stop else { return false }
+                actions.append(key);return true
+            },pause:{ _ in })
+            precondition(result == (actions == keys))
+            return actions
+        }
+        precondition(run(frames)==keys)
+        for i in frames.indices {
+            precondition(run(frames,missing:2*i) == Array(keys.prefix(i)))
+            precondition(run(frames,missing:2*i+1) == Array(keys.prefix(i)))
+            precondition(run(frames,changed:2*i+1) == Array(keys.prefix(i)))
+            precondition(run(frames,stop:i) == Array(keys.prefix(i)))
+        }
+        for (index,bad) in [(0,idle.replacingOccurrences(of:"Ask Codex to do anything",with:"draft")),
+                            (0,idle.replacingOccurrences(of:warning,with:"Status line loading")),
+                            (1,status.replacingOccurrences(of:"› /status\n",with:"› /status and text\n")),
+                            (4,header+"Session: "+other+footer),(4,header+"Session: "+sid+"\nSession: "+other+footer),
+                            (6,frames[6].replacingOccurrences(of:"› /statusline\n",with:"› /statusline draft\n")),
+                            (8,provider.replacingOccurrences(of:"statusline_2",with:"statusline_20")),
+                            (8,provider.replacingOccurrences(of:"(current)",with:"(old)"))] {
+            var badFrames = frames;badFrames[index] = bad
+            precondition(run(badFrames) == Array(keys.prefix(index)))
+        }
+        func stopped(_ samples: [String?], allowWrite: Bool = true) -> (stage: String, reason: String) {
+            var reads = 0, stage = "", reason = ""
+            let result = R.run(sid:sid,slot:2,sample:{
+                let value = reads < samples.count ? samples[reads] : nil
+                reads += 1
+                return value
+            },write:{ _ in allowWrite },pause:{ _ in },onStop:{ stage = $0; reason = $1 })
+            precondition(!result && !stage.isEmpty && !reason.isEmpty)
+            return (stage,reason)
+        }
+        var stop = stopped([nil])
+        precondition(stop.stage == "idle" && stop.reason == "first_sample_unavailable")
+        stop = stopped(["not the idle page"])
+        precondition(stop.stage == "idle" && stop.reason == "page_mismatch")
+        stop = stopped([idle,nil])
+        precondition(stop.stage == "idle" && stop.reason == "second_sample_unavailable")
+        stop = stopped([idle,idle+"!"])
+        precondition(stop.stage == "idle" && stop.reason == "frame_changed")
+        stop = stopped([idle,idle],allowWrite:false)
+        precondition(stop.stage == "idle" && stop.reason == "write_rejected")
+        var invalidStage = "", invalidReason = ""
+        precondition(!R.run(sid:"invalid",slot:2,sample:{ nil },write:{ _ in false },pause:{ _ in },onStop:{
+            invalidStage = $0; invalidReason = $1
+        }))
+        precondition(invalidStage == "identity" && invalidReason == "invalid")
+
+        let root = URL(fileURLWithPath:"/tmp").appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let panel = PermissionBridge(root:root)
+        precondition(panel.quietGeneration == nil)
+        panel.start {} onMissingSession: { done in done() }
+        guard let initial = panel.quietGeneration, let lease = panel.recoveryLease() else { fatalError("quiet guard") }
+        defer { close(lease) }
+        let deployment = open(root.appendingPathComponent("switch.lock").path,O_RDWR)
+        precondition(deployment >= 0 && flock(deployment,LOCK_EX|LOCK_NB) != 0)
+        close(deployment)
+        precondition(panel.checkPanel(pid:getpid()))
+        for _ in 0..<100 where panel.quietGeneration == nil { Thread.sleep(forTimeInterval:0.01) }
+        precondition(panel.quietGeneration != nil && panel.quietGeneration != initial)
+        print("Recovery: 10 stages, 40 interruptions, 8 bad frames, 10 unsafe targets and connection guard passed")
+    }
+
+    static func sharedCodexBindings() {
+        typealias View = DataCollector.CodexRegistration
+        let pid = getpid()
+        let view = View(pid: pid, slot: 2, terminalID: "T", tty: "/dev/ttys009",
+                        instance: "lease", sessionID: "original", epoch: "v1", publisher: 10)
+        func lease(_ instance: String) -> View {
+            View(pid: pid, slot: 2, terminalID: "T", tty: "/dev/ttys009",
+                 instance: instance, sessionID: nil, epoch: nil, publisher: nil)
+        }
+        precondition(view.matches(lease("lease"), pid: pid, tty: "ttys009", target: "T"))
+        precondition(!view.matches(lease("recycled"), pid: pid, tty: "ttys009", target: "T"))
+        precondition(!view.matches(lease("lease"), pid: pid+1, tty: "ttys009", target: "T"))
+        precondition(!view.matches(lease("lease"), pid: pid, tty: "ttys002", target: "T"))
+        precondition(!view.matches(lease("lease"), pid: pid, tty: "ttys009", target: "Z"))
+        let session = ApprovalSession(client: .codex, id: "original")
+        func task(_ id: String, _ target: String) -> AgentTaskItem {
+            AgentTaskItem(id: id, sessionId: "original", channel: .codex, modelName: "", reasoningEffort: "",
+                          tabLabel: "", title: "", detail: "", state: .running, terminalApp: .iterm2,
+                          terminalTargetId: target, orphanPid: nil, approvalSession: session, agentKind: "codex")
+        }
+        let a = task("a","T"), b = task("b","U")
+        let request = PendingApproval(id: UUID(), session: session, cwd: "/", tool: "mock", details: "",
+                                      createdAt: Date(), suggestionsData: nil, allowSimilarSummary: nil)
+        precondition(PermissionBridge.routes([a,b])[session] == Set(["a","b"]))
+        precondition(PermissionBridge.routes([a,a]).isEmpty)
+        precondition(DataCollector.applyingApprovals([request], to: [a,b]).flatMap(\.approvals) == [request])
+        precondition(DataCollector.applyingApprovals([request], to: [b]).flatMap(\.approvals) == [request])
+        precondition(DataCollector.verifiedTask(in: [a,b], id: "a", target: "T") == a)
+        precondition(DataCollector.verifiedTask(in: [a,b], id: "a", target: "U") == nil)
+        precondition(DataCollector.verifiedTask(in: [task("replacement","T")], id: "a", target: "T") == nil)
+    }
+
+    static func piStalePinnedSession() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("observer-stale-pi-\(UUID().uuidString)", isDirectory: true)
+        let cache = DataCollector.AgentRuntime.directory(home: home)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let sessionId = "11111111-1111-4111-8111-111111111111"
+        let runtimeFile = cache.appendingPathComponent("pi-\(getpid()).json")
+        try Data(#"{"sessionID":"\#(sessionId)","state":"running","provider":"catpaw"}"#.utf8)
+            .write(to: runtimeFile, options: .atomic)
+        func task(_ sid: String) -> AgentTaskItem {
+            AgentTaskItem(
+                id: "iterm-tab-7", sessionId: sid, channel: .catpaw,
+                modelName: "m", reasoningEffort: "", tabLabel: "Pi · Tab 7 · ~",
+                title: "任务", detail: "运行中", state: .running,
+                terminalApp: .iterm2, terminalTargetId: "tab-7", orphanPid: nil,
+                agentKind: "pi"
+            )
+        }
+
+        let live = task(sessionId)
+        let pinFile = home.appendingPathComponent("pins.json")
+        let store = PinnedSessionsStore(fileURL: pinFile)
+        precondition(store.setPinned(live, true).saved)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: runtimeFile.path
+        )
+        precondition(
+            DataCollector.AgentRuntime.read(pid: getpid(), home: home, pi: true) == nil,
+            "Stale Pi runtime must not supply task state"
+        )
+        // A pid-reused cache cannot confer a terminal or approval destination.
+        precondition(DataCollector.nativeSession(kind: "pi", pid:getpid(), target:"tab-7", runtime:nil, claude:[]) == nil)
+        let archived = store.merging([])
+        precondition(archived.count == 1 && archived[0].id.hasPrefix("pinned-"))
+        precondition(archived[0].tabLabel == "已归档 · 原 Tab 7")
+        precondition(store.merging(archived).count == 1, "Archived input must not create another card")
+        let persisted = try JSONDecoder().decode([PinnedSessionEntry].self, from: Data(contentsOf: pinFile))
+        precondition(
+            persisted.count == 1 && persisted[0].tabLabel == live.tabLabel && persisted[0].detail == live.detail,
+            "Archived cards must not overwrite live pin metadata"
+        )
+
+        precondition(archived[0].terminalTargetId == nil && archived[0].approvalSession == nil)
+        let merged = store.merging([live])
+        precondition(merged.count == 1 && merged[0].id == live.id)
+
+    }
+
+    static func pinnedSessions() throws {
+        func task(_ sid: String, kind: String = "codex", title: String = "title", state: TaskRunState = .running) -> AgentTaskItem {
+            AgentTaskItem(
+                id: "live-\(kind)-\(sid)", sessionId: sid, channel: .codex,
+                modelName: "m", reasoningEffort: "high", tabLabel: "Tab \(sid)",
+                title: title, detail: "detail", state: state,
+                terminalApp: .iterm2, terminalTargetId: "target", orphanPid: nil,
+                approvalSession: ApprovalSession(client: .codex, id: sid), agentKind: kind
+            )
+        }
+
+        precondition(SessionPinning.key(agentKind: "codex", sessionId: "abc-123") == "codex:abc-123")
+        precondition(SessionPinning.key(agentKind: "", sessionId: "abc") == nil)
+        precondition(SessionPinning.key(agentKind: "codex", sessionId: "bad/key") == nil)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("observer-pinning-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("pins.json")
+        let store = PinnedSessionsStore(fileURL: file)
+        let first = task("first", title: "旧标题")
+        let second = task("second", kind: "pi")
+        let ordinary = task("ordinary")
+        precondition(store.setPinned(first, true).saved)
+        precondition(store.setPinned(second, true).saved)
+        precondition(store.isPinned(first) && store.isPinned(second) && !store.isPinned(ordinary))
+
+        let live: [AgentTaskItem] = [ordinary, second, first]
+        let ordered = store.merging(live)
+        precondition(ordered.map { $0.sessionId } == ["first", "second", "ordinary"])
+        precondition(store.merging(live).count == live.count, "Repeated merge must not duplicate live tasks")
+
+        // Within pinned sessions, urgent states (waiting > failed > running > done/archived)
+        // float ahead of earlier-pinned idle sessions.
+        let doneFirst = task("first", state: .done)
+        let waitingSecond = task("second", kind: "pi", state: .waiting)
+        let urgencyOrdered = store.merging([ordinary, doneFirst, waitingSecond])
+        precondition(urgencyOrdered.map { $0.sessionId } == ["second", "first", "ordinary"],
+                     "Urgent pinned task must sort ahead of idle pinned task")
+        // Live done pinned task sorts ahead of archived pinned task.
+        let mixedArchived = store.merging([task("second", kind: "pi", state: .done)])
+        precondition(mixedArchived.map { $0.sessionId } == ["second", "first"],
+                     "Live pinned task must sort ahead of archived pinned task")
+
+        // An unpinned task with an active approval floats above pinned tasks without approvals,
+        // and returns below pinned tasks once the approval is resolved.
+        var ordinaryApproving = ordinary
+        ordinaryApproving.approvals = [PendingApproval(
+            id: UUID(), session: ApprovalSession(client: .codex, id: "ordinary"),
+            cwd: "/tmp", tool: "bash", details: "ls", createdAt: Date(),
+            suggestionsData: nil, allowSimilarSummary: nil
+        )]
+        let approvalOrdered = store.merging([ordinaryApproving, first, second])
+        precondition(approvalOrdered.map { $0.sessionId } == ["ordinary", "first", "second"],
+                     "Active approval must float above pinned tasks")
+        let afterApproval = store.merging([ordinary, first, second])
+        precondition(afterApproval.map { $0.sessionId } == ["first", "second", "ordinary"],
+                     "Task must return below pinned tasks once approval is resolved")
+
+        var updated = first
+        updated = AgentTaskItem(
+            id: updated.id, sessionId: updated.sessionId, channel: updated.channel,
+            modelName: updated.modelName, reasoningEffort: updated.reasoningEffort,
+            tabLabel: updated.tabLabel, title: "新标题", detail: updated.detail,
+            state: .done, terminalApp: updated.terminalApp,
+            terminalTargetId: updated.terminalTargetId, orphanPid: updated.orphanPid,
+            approvalSession: updated.approvalSession, agentKind: updated.agentKind
+        )
+        _ = store.merging([updated])
+        let archived = store.merging([])
+        precondition(archived.count == 2)
+        precondition(archived[0].title == "新标题" && archived[0].detail == "已结束 · 置顶保留")
+        precondition(archived.map(\.tabLabel) == ["已归档 · 原 Tab first", "已归档 · 原 Tab second"])
+        precondition(archived.allSatisfy { $0.terminalTargetId == nil })
+        precondition(archived.allSatisfy { $0.approvalSession == nil })
+        precondition(store.merging([]).count == 2, "Archived pins must not be duplicated")
+
+        let reloaded = PinnedSessionsStore(fileURL: file)
+        precondition(reloaded.isPinned(first) && reloaded.isPinned(second), "Pins must survive reload")
+        precondition(reloaded.unpin(key: "codex:first"))
+        precondition(!reloaded.isPinned(first))
+        precondition(reloaded.merging([]).map { $0.sessionId } == ["second"], "Unpin must remove archived task")
+
+        // A directory cannot be replaced by the JSON file: save must fail without changing memory state.
+        let badStore = PinnedSessionsStore(fileURL: dir)
+        let failed = badStore.setPinned(first, true)
+        precondition(!failed.saved && !badStore.isPinned(first))
+        precondition(!badStore.unpin(key: "missing"))
+    }
+
     static func commands() {
         precondition(DataCollector.runCmd("/bin/echo", ["ok"]) == "ok\n")
         precondition(DataCollector.runCmd("/usr/bin/false", []) == nil)
@@ -529,5 +1153,141 @@ struct CollectorTests {
         let start = ProcessInfo.processInfo.systemUptime
         precondition(DataCollector.runCmd("/bin/sleep", ["3"], timeout: 0.1) == nil)
         precondition(ProcessInfo.processInfo.systemUptime - start < 2)
+    }
+
+    static func piForegroundHelpers() {
+        typealias Front = DataCollector.ForegroundProcess
+        func front(_ name: String, _ pid: Int32, _ parent: Int32, _ start: UInt64, group: Int32 = 600) -> Front {
+            Front(kind: name, pid: pid, parent: parent, group: group, start: start)
+        }
+        let pi = front("pi", 600, 8, 10)
+        let mc = front("mc", 700, 600, 20)
+        let first = front("claude", 3, 700, 30) // PID wrapped; smaller is not older.
+        let second = front("claude", 999, 701, 50)
+        let relays: [Int32: Front] = [700: mc, 701: front("mc", 701, 600, 40)]
+        func choose(_ group: [Front], _ bridges: [Int32: Front] = relays,
+                    reject: Int32? = nil) -> Int32? {
+            DataCollector.foregroundOwner(group, relays: bridges) { root, bridge, child in
+                precondition(root.pid == pi.pid && bridge.pid == child.parent)
+                return child.pid != reject
+            }?.pid
+        }
+        // A model change may overlap two helpers, or return to a direct model.
+        for group in [[pi], [first, pi], [pi, first], [second, pi, first], [pi, second], [pi]] {
+            precondition(choose(group) == pi.pid)
+        }
+        let helpers = (0..<4).map { front("pi", 800 + Int32($0), 600, 25) }
+        func withChildren(_ list: [Front], _ relay: [Int32: Front] = [:]) -> Int32? {
+            DataCollector.foregroundOwner(list, relays: relay, verifyChild: { parent, child in
+                parent.pid == pi.pid && helpers.contains { $0.pid == child.pid }
+            }) { parent, mc, _ in parent.pid == mc.parent }?.pid
+        }
+        precondition(withChildren([pi] + helpers) == pi.pid)
+        precondition(withChildren([pi,helpers[0],first], [700: front("mc",700,800,28)]) == pi.pid)
+        precondition(withChildren([pi,helpers[0],first], relays) == pi.pid)
+        precondition(withChildren([pi,front("pi",800,7,25)]) == nil)
+        precondition(withChildren([pi,front("pi",800,600,9)]) == nil)
+        precondition(withChildren([pi,front("pi",800,600,25,group:800)]) == nil)
+        precondition(withChildren([pi,front("pi",900,600,25)]) == nil)
+        let standalone = front("claude", 300, 7, 5, group: 300)
+        precondition(choose([standalone]) == 300)
+        precondition(choose([first]) == nil)
+        precondition(choose([]) == nil)
+        precondition(choose([pi, standalone]) == nil)
+        precondition(choose([pi, first, standalone]) == nil)
+        precondition(choose([pi, first, front("pi", 12, 600, 33)]) == nil)
+        precondition(choose([pi, first, front("opencode", 12, 600, 33)]) == nil)
+        precondition(choose([pi, first], [:]) == nil)
+        precondition(choose([pi, first], [700: front("mc", 700, 12, 20)]) == nil)
+        precondition(choose([pi, first], [700: front("mc", 700, 600, 20, group: 42)]) == nil)
+        precondition(choose([pi, first], [700: front("mc", 700, 600, 31)]) == nil)
+        precondition(choose([front("pi", 600, 8, 25), first]) == nil)
+        precondition(choose([pi, front("claude", 3, 700, 30, group: 99)]) == nil)
+        precondition(choose([front("pi", 600, 8, 10, group: 7), first]) == nil)
+        precondition(choose([pi, first], reject: first.pid) == nil)
+        precondition(choose([pi, first, second], reject: second.pid) == nil)
+        precondition(DataCollector.nativeSession(kind: "pi", pid: pi.pid, target: "tab", runtime: nil, claude: []) == nil)
+
+        let flags = ["-p", "--model", "test", "--no-session-persistence", "--tools", "",
+                     "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
+                     "--output-format", "stream-json"]
+        precondition(DataCollector.catPawArguments(flags))
+        precondition(DataCollector.catPawArguments(["--print"] + flags.dropFirst()))
+        for i in flags.indices {
+            var changed = flags
+            changed[i] = i == 2 ? "" : "not-the-flag"
+            precondition(!DataCollector.catPawArguments(changed))
+        }
+        precondition(!DataCollector.catPawArguments([]))
+        precondition(!DataCollector.catPawArguments(["--system-prompt", flags.joined(separator: " ")]))
+    }
+
+    static func modelSwitching(_ dir: URL) throws {
+        let home = dir.appendingPathComponent("model-home")
+        let fm = FileManager.default
+        for sub in [".claude", ".codex", ".pi/agent/extensions"] {
+            try fm.createDirectory(at: home.appendingPathComponent(sub), withIntermediateDirectories: true)
+        }
+        let files: [(String, String)] = [
+            (".claude/settings.json", #"{"model":"deepseek-v4.1-flash[1M]","modelPicker":{"options":[{"model":"kimi-k3.1-pro[1M]","label":"kimi-k3.1-pro[1M]"},{"model":"friday/kimi-k3.1-pro","label":"[Friday] kimi-k3.1-pro"}]}}"#),
+            (".codex/models_cache.json", #"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list","priority":1,"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},{"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":2},{"slug":"gpt-6.2-sol","visibility":"list","priority":3}]}"#),
+            (".pi/agent/models.json", #"{"providers":{"friday":{"models":[{"id":"kimi-k3.1-pro","name":"Kimi K3.1 Pro"}]},"openai-codex":{"modelOverrides":{"gpt-6.3-astra":{"contextWindow":872000}}}}}"#),
+            (".pi/agent/models-store.json", #"{"openai-codex":{"models":[{"id":"gpt-6.3-astra","name":"GPT-6.3 Astra","reasoning":true,"thinkingLevelMap":{"minimal":"low","xhigh":"xhigh","max":"max"}}]}}"#),
+            (".pi/agent/extensions/catpaw.ts", #"const ids = ["deepseek-v4.1-flash[1M]", "glm-5.4"];"#),
+        ]
+        for (path, body) in files {
+            try body.write(to: home.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        }
+
+        // Catalogs read each client's own config; no entry may be invented when the file is missing.
+        let claudeModels = DataCollector.modelCatalog(agentKind: "claude", home: home)
+        precondition(claudeModels.map(\.id) == ["kimi-k3.1-pro[1M]", "friday/kimi-k3.1-pro", "deepseek-v4.1-flash[1M]"])
+        precondition(claudeModels.first?.reasoningLevels == ["low", "medium", "high", "max"])
+
+        let codexModels = DataCollector.modelCatalog(agentKind: "codex", home: home)
+        precondition(codexModels.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol"])
+        precondition(codexModels.first?.reasoningLevels == ["low", "medium", "high"])
+        precondition(codexModels.last?.reasoningLevels == [])
+
+        let piModels = DataCollector.modelCatalog(agentKind: "pi", home: home)
+        precondition(piModels.map(\.id) ==
+            ["friday/kimi-k3.1-pro", "openai-codex/gpt-6.3-astra",
+             "catpaw/deepseek-v4.1-flash[1M]", "catpaw/glm-5.4"])
+        precondition(piModels[0].reasoningLevels == [])
+        precondition(piModels[1].reasoningLevels == ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+        precondition(piModels[3].reasoningLevels == ["low", "medium", "high", "xhigh", "max"])
+        precondition(DataCollector.modelCatalog(agentKind: "opencode", home: home).isEmpty)
+        precondition(DataCollector.modelCatalog(agentKind: "", home: home).isEmpty)
+
+        precondition(DataCollector.modelSwitchCommand(agentKind: "pi", model: "catpaw/glm-5.4") == "/model catpaw/glm-5.4")
+        precondition(DataCollector.modelSwitchCommands(agentKind: "pi", model: "catpaw/glm-5.4", reasoning: "high") == ["/model catpaw/glm-5.4", "/thinking high"])
+        precondition(DataCollector.modelSwitchCommands(agentKind: "codex", model: "gpt-6.3-astra", reasoning: "xhigh") == ["/model gpt-6.3-astra --reasoning=xhigh"])
+        precondition(DataCollector.modelSwitchCommands(agentKind: "claude", model: "deepseek-v4.1-flash[1M]", reasoning: "max") == ["/model deepseek-v4.1-flash[1M]", "/effort max"])
+        precondition(DataCollector.modelSwitchCommands(agentKind: "pi", model: "catpaw/glm-5.4", reasoning: "high; rm -rf /") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "pi", model: "glm-5.4") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "claude", model: "deepseek-v4.1-flash[1M]") == "/model deepseek-v4.1-flash[1M]")
+        precondition(DataCollector.modelSwitchCommand(agentKind: "claude", model: "friday/kimi-k3.1-pro") == "/model friday/kimi-k3.1-pro")
+        precondition(DataCollector.modelSwitchCommand(agentKind: "codex", model: "gpt-6.3-astra") == "/model gpt-6.3-astra")
+        precondition(DataCollector.modelSwitchCommand(agentKind: "opencode", model: "friday/kimi-k3.1-pro") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "codex", model: "") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "codex", model: "gpt-6.3-astra; rm -rf /") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "claude", model: "gpt\n/model") == nil)
+        precondition(DataCollector.modelSwitchCommand(agentKind: "claude", model: String(repeating: "a", count: 121)) == nil)
+
+        let plain = DataCollector.buildITermSendArgs(sessionId: "term-1", text: "/model catpaw/glm-5.4")
+        precondition(plain.count == 2 && plain[0].last == "/model catpaw/glm-5.4" && plain[1].last == "\r")
+        let pasted = DataCollector.buildITermSendArgs(sessionId: "term-1", text: "/model catpaw/glm-5.4", bracketedPaste: true)
+        precondition(pasted.count == 2 && pasted[0].last == "\u{1B}[200~/model catpaw/glm-5.4\u{1B}[201~" && pasted[1].last == "\r")
+
+        precondition(DataCollector.piSkipThinkingMarkerURL(sessionId: "../escape", home: home) == nil)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        DataCollector.markPiSkipThinkingPrompt(sessionId: "sess-1", model: "catpaw/glm-5.4", ttlSeconds: 5, now: now, home: home)
+        let markerURL = DataCollector.piSkipThinkingMarkerURL(sessionId: "sess-1", home: home)!
+        let markerData = try Data(contentsOf: markerURL)
+        let markerJSON = try JSONSerialization.jsonObject(with: markerData) as! [String: Any]
+        precondition(markerJSON["model"] as? String == "catpaw/glm-5.4")
+        precondition(markerJSON["expiresAt"] as? Int64 == 1_700_000_005_000)
+        DataCollector.clearPiSkipThinkingPrompt(sessionId: "sess-1", home: home)
+        precondition(!fm.fileExists(atPath: markerURL.path))
     }
 }

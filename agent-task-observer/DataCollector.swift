@@ -42,6 +42,18 @@ struct OpenCodeSource: Equatable {
     }
 }
 
+struct ModelOption: Equatable {
+    let id: String
+    let label: String
+    let reasoningLevels: [String]
+
+    init(id: String, label: String, reasoningLevels: [String] = []) {
+        self.id = id
+        self.label = label
+        self.reasoningLevels = reasoningLevels
+    }
+}
+
 struct AgentTaskItem: Identifiable, Equatable {
     let id: String
     let sessionId: String
@@ -54,7 +66,7 @@ struct AgentTaskItem: Identifiable, Equatable {
     var state: TaskRunState
     var openCode: OpenCodeSource? = nil
     let terminalApp: TerminalApp?
-    let terminalTargetId: String?
+    var terminalTargetId: String?
     let orphanPid: Int32?
     var approvalSession: ApprovalSession?
     var agentKind: String = ""
@@ -121,7 +133,39 @@ enum DataCollector {
     private static func displayOnly(_ task: AgentTaskItem) -> AgentTaskItem {
         var item = task
         item.approvalSession = nil
+        item.terminalTargetId = nil
+        item.approvals = []
+        item.detail = "暂时无法核实终端，仅保留上次状态"
         return item
+    }
+
+    static let codexSyncInterruptedDetail = "状态同步中断，保留上次会话信息；远程发送和审批暂停"
+
+    // A stale statusline registration must not split one foreground into an archived pin and
+    // an unidentified live card. Carry display metadata only while the exact process and
+    // terminal instance remain unchanged; never restore an action or approval route.
+    static func codexDisplayOnly(_ fallback: AgentTaskItem, previousTasks: [AgentTaskItem],
+                                 processStem: String, targetId: String) -> AgentTaskItem {
+        guard fallback.agentKind == "codex", fallback.sessionId.isEmpty,
+              fallback.terminalTargetId == nil, fallback.approvalSession == nil else { return fallback }
+        let candidates = previousTasks.filter { previous in
+            guard previous.agentKind == "codex", previous.terminalApp == .iterm2,
+                  validHistoryKey("codex", previous.sessionId), previous.id.hasPrefix(processStem + ":") else { return false }
+            let verified = previous.terminalTargetId == targetId
+                && previous.approvalSession == ApprovalSession(client: .codex, id: previous.sessionId)
+            let carriedDisplay = previous.id == processStem + "::"
+                && previous.terminalTargetId == nil && previous.approvalSession == nil
+                && previous.detail == codexSyncInterruptedDetail
+            return verified || carriedDisplay
+        }
+        guard candidates.count == 1, let previous = candidates.first else { return fallback }
+        return AgentTaskItem(
+            id: fallback.id, sessionId: previous.sessionId, channel: previous.channel,
+            modelName: previous.modelName, reasoningEffort: previous.reasoningEffort,
+            tabLabel: fallback.tabLabel, title: previous.title, detail: codexSyncInterruptedDetail,
+            state: fallback.state, terminalApp: fallback.terminalApp, terminalTargetId: nil,
+            orphanPid: nil, approvalSession: nil, agentKind: "codex"
+        )
     }
 
     // MARK: - 1. Three-Platform Quotas (reuse OneAboveAllAI cache)
@@ -187,53 +231,8 @@ enum DataCollector {
         let runState: TaskRunState?
     }
 
-    struct GhosttyMatcher {
-        private var bindings: [pid_t: (tty: String, terminalID: String)] = [:]
-
-        mutating func match(_ agents: [GhosttyTTYAgent], to tabs: [GhosttyTab]) -> [pid_t: GhosttyTab] {
-            let byID = Dictionary(grouping: tabs, by: \.terminalId)
-            var available = tabs.filter { !$0.terminalId.isEmpty && byID[$0.terminalId]?.count == 1 }
-            var matches: [pid_t: GhosttyTab] = [:]
-
-            // Once established, the process/TTY and terminal ID survive renames and tab reordering.
-            for agent in agents {
-                guard let old = bindings[agent.pid], old.tty == agent.tty,
-                      let i = available.firstIndex(where: { $0.terminalId == old.terminalID }) else { continue }
-                matches[agent.pid] = available.remove(at: i)
-            }
-
-            func titleMatches(_ agent: GhosttyTTYAgent, _ tab: GhosttyTab) -> Bool {
-                guard !agent.baseTitle.isEmpty else { return false }
-                let name = tab.name.trimmingCharacters(in: .whitespaces)
-                if name == agent.baseTitle { return true }
-                guard inferStateFromTitle(name) != nil, let space = name.firstIndex(of: " ") else { return false }
-                return name[name.index(after: space)...] == agent.baseTitle
-            }
-
-            // Check both directions before consuming a candidate. A status icon alone is not an identity.
-            for requireTitle in [true, false] {
-                let remaining = agents.filter { matches[$0.pid] == nil }
-                func agrees(_ agent: GhosttyTTYAgent, _ tab: GhosttyTab) -> Bool {
-                    !agent.cwd.isEmpty && agent.cwd == tab.workingDirectory && (!requireTitle || titleMatches(agent, tab))
-                }
-                for agent in remaining {
-                    let candidates = available.filter { agrees(agent, $0) }
-                    guard candidates.count == 1, let tab = candidates.first,
-                          remaining.filter({ agrees($0, tab) }).count == 1 else { continue }
-                    if !requireTitle && !agent.baseTitle.isEmpty && inferStateFromTitle(tab.name) != nil { continue }
-                    matches[agent.pid] = tab
-                    available.removeAll { $0.terminalId == tab.terminalId }
-                }
-            }
-            bindings.removeAll(keepingCapacity: true)
-            for agent in agents {
-                if let tab = matches[agent.pid] { bindings[agent.pid] = (agent.tty, tab.terminalId) }
-            }
-            return matches
-        }
-    }
-
-    private static var ghosttyMatcher = GhosttyMatcher()
+    // Ghostty surfaces expose names and working directories, not a verified PTY.
+    // Show the task by device; do not route actions using display text.
 
     private struct RouteInfo {
         let channel: AgentChannel
@@ -248,7 +247,7 @@ enum DataCollector {
         let isError: Bool
     }
 
-    private static var it2BinaryPath: String? {
+    static var it2BinaryPath: String? {
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/iterm2/it2").path
         return FileManager.default.isExecutableFile(atPath: path) ? path : nil
@@ -295,30 +294,30 @@ enum DataCollector {
         let ghosttyAgents = ghosttyTabs.isEmpty ? [] : fetchGhosttyAgentTTYs(
             tmpDir: tmpDir, claudeSessions: claudeSessions, processes: processes, ghosttyPids: ghosttyPids, runtimes: runtimes
         )
-        func owner(of tab: ITermTab) -> String {
-            let shortTTY = tab.tty.replacingOccurrences(of: "/dev/", with: "")
-            let sidCandidates = [
-                tmpDir.appendingPathComponent("claude-title-owner-\(tab.uniqueId)"),
-                shortTTY.isEmpty ? nil : tmpDir.appendingPathComponent("claude-title-tty-\(shortTTY)"),
-            ].compactMap { url -> (sid: String, mtime: Date)? in
-                guard let url,
-                      let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !value.isEmpty else { return nil }
-                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return (value, mtime)
-            }
-            return sidCandidates.max(by: { $0.mtime < $1.mtime })?.sid ?? ""
-        }
+        // If a split/restore produced two records for a terminal or TTY, neither
+        // record may acquire the foreground session until the next clean sample.
+        let targets = Dictionary(grouping: itermTabs, by: \.uniqueId)
+        let devices = Dictionary(grouping: itermTabs, by: { URL(fileURLWithPath: $0.tty).lastPathComponent })
+        var epochs: [pid_t: String] = [:]
         let activeTabs = itermTabs.compactMap { tab -> (ITermTab, String, pid_t, String)? in
             guard let (kind, pid) = processes.agent(on: tab.tty) else { return nil }
-            return (tab, kind, pid, (kind == "opencode" || kind == "pi") ? (runtimes[pid]?.sessionID ?? "") : owner(of: tab))
+            guard !tab.uniqueId.isEmpty, targets[tab.uniqueId]?.count == 1,
+                  devices[URL(fileURLWithPath: tab.tty).lastPathComponent]?.count == 1 else { return nil }
+            if kind == "codex" {
+                let view = CodexRecovery.live.owns(tab.uniqueId) ? nil
+                    : CodexRegistration.current(home: home, pid: pid, tty: tab.tty, target: tab.uniqueId)
+                if let view, let epoch = view.epoch { epochs[pid] = "\(view.instance):\(epoch)" }
+                return (tab, kind, pid, view?.sessionID ?? "")
+            }
+            epochs[pid] = runtimes[pid]?.epoch
+            let sid = nativeSession(kind: kind, pid: pid, target: tab.uniqueId,
+                                    runtime: runtimes[pid], claude: claudeSessions)
+            return (tab, kind, pid, sid ?? "")
         }
-        let codexIDs = activeTabs.filter { $0.1 == "codex" }.map { $0.3 }
-            + ghosttyAgents.filter { $0.agentKind == "codex" }.map { $0.sessionId }
+        let codexIDs = activeTabs.filter { $0.1 == "codex" && !$0.3.isEmpty }.map { $0.3 }
         let codexThreads = codexIDs.isEmpty ? [:] : loadCodexThreads(home: home, ids: codexIDs)
-        let openCodeIDs = activeTabs.filter { $0.1 == "opencode" }.map { $0.3 }
-            + ghosttyAgents.filter { $0.agentKind == "opencode" }.map { $0.sessionId }
+        let openCodeIDs = (activeTabs.filter { $0.1 == "opencode" }.map { $0.3 }
+            + ghosttyAgents.filter { $0.agentKind == "opencode" }.map { $0.sessionId }).filter { !$0.isEmpty }
         let opencodeSessions = openCodeIDs.isEmpty ? [] : loadOpenCodeSessions(home: home, ids: openCodeIDs)
         let opencodeById = Dictionary(uniqueKeysWithValues: opencodeSessions.map { ($0.id, $0) })
 
@@ -347,7 +346,22 @@ enum DataCollector {
             statusDetail: String? = nil,
             backgroundTasks: Int = 0
         ) -> AgentTaskItem {
-            if !sid.isEmpty { seenSessionIds.insert(sid) }
+            let identity = "\(itemId):\(agentKind):\(agentPID):\(processes.startedAt[agentPID] ?? 0):\(sid):\(epochs[agentPID] ?? "")"
+            guard validHistoryKey(agentKind, sid), let start = processes.startedAt[agentPID],
+                  processStart(agentPID) == start else {
+                let fallback: AgentChannel = agentKind == "codex" ? .codex : agentKind == "pi" ? .pi : agentKind == "opencode" ? .friday : .catpaw
+                let unidentified = AgentTaskItem(id: identity, sessionId: "", channel: fallback, modelName: "", reasoningEffort: "",
+                    tabLabel: tabIdx.map { "Tab \($0) · \(agentKind)" } ?? targetId,
+                    title: "未确认当前会话", detail: "远程操作暂停。可从全部历史会话中查找记录。",
+                    state: runState, terminalApp: terminalApp, terminalTargetId: nil, orphanPid: nil, agentKind: agentKind)
+                if agentKind == "codex", sid.isEmpty, let start = processes.startedAt[agentPID],
+                   processStart(agentPID) == start {
+                    let stem = "\(itemId):codex:\(agentPID):\(start)"
+                    return codexDisplayOnly(unidentified, previousTasks: previousTasks, processStem: stem, targetId: targetId)
+                }
+                return unidentified
+            }
+            seenSessionIds.insert(sid)
             let displayTitle = !baseTitle.isEmpty ? baseTitle : cleanTabName(rawName)
             let destination = tabIdx == nil ? nil : targetId
             let label = tabIdx.map { "Tab \($0)" } ?? targetId
@@ -360,7 +374,7 @@ enum DataCollector {
                 let topic = !name.isEmpty ? name : (!summary.isEmpty ? summary : displayTitle)
                 let detail = !name.isEmpty && !summary.isEmpty ? summary : (runtime?.cwd ?? statusDetail ?? "")
                 return AgentTaskItem(
-                    id: itemId, sessionId: sid.isEmpty ? targetId : sid,
+                    id: identity, sessionId: sid,
                     channel: runtime?.piChannel ?? .pi, modelName: runtime?.model ?? "",
                     reasoningEffort: runtime?.effort ?? "", tabLabel: "Pi · \(tabLabel)",
                     title: topic, detail: detail.isEmpty ? "Pi · \(runState.rawValue)" : detail,
@@ -379,8 +393,8 @@ enum DataCollector {
                     return runState == .waiting ? "等待审批授权" : (runState == .running ? "Codex 执行中" : "空闲待命")
                 }()
                 return AgentTaskItem(
-                    id: itemId,
-                    sessionId: sid.isEmpty ? targetId : sid,
+                    id: identity,
+                    sessionId: sid,
                     channel: .codex,
                     modelName: model,
                     reasoningEffort: effort,
@@ -402,8 +416,8 @@ enum DataCollector {
                 let topic = (oc?.title.isEmpty == false ? oc!.title : nil) ?? displayTitle
                 let source = OpenCodeSource(pid: agentPID, backgroundPrefix: bgPrefix, statusDetail: statusDetail)
                 return AgentTaskItem(
-                    id: itemId,
-                    sessionId: sid.isEmpty ? targetId : sid,
+                    id: identity,
+                    sessionId: sid,
                     channel: channel,
                     modelName: model,
                     reasoningEffort: effort,
@@ -434,8 +448,8 @@ enum DataCollector {
                     return runState == .running ? "Claude 执行中" : "空闲待命"
                 }()
                 return AgentTaskItem(
-                    id: itemId,
-                    sessionId: sid.isEmpty ? targetId : sid,
+                    id: identity,
+                    sessionId: sid,
                     channel: channel,
                     modelName: model,
                     reasoningEffort: effort,
@@ -456,34 +470,8 @@ enum DataCollector {
         let it2Path = it2BinaryPath
         let fallbackDeadline = DispatchTime.now() + 1
         for (tab, agentKind, agentPid, owner) in activeTabs {
-            var sid = owner
-            if sid.isEmpty {
-                if agentKind == "claude" {
-                    if let front = claudeSessions.first(where: { $0.pid == agentPid }) {
-                        if let pj = front.parkedJobId, !pj.isEmpty,
-                           let bg = claudeSessions.first(where: { $0.kind == "bg" && $0.jobId == pj && processes.parents[$0.pid] != nil }),
-                           findClaudeTranscript(sid: bg.sessionId, cwd: bg.cwd, home: home) != nil {
-                            sid = bg.sessionId
-                        } else {
-                            sid = front.sessionId
-                        }
-                    }
-                } else if agentKind == "codex" {
-                    let cleaned = cleanTabName(tab.name)
-                    if !cleaned.isEmpty,
-                       let matched = codexThreads.first(where: { !seenSessionIds.contains($0.key) && $0.value.title == cleaned }) {
-                        sid = matched.key
-                    }
-                } else if agentKind == "opencode", runtimes[agentPid] == nil {
-                    let cwd = processCwd(pid: agentPid) ?? ""
-                    if !cwd.isEmpty {
-                        let matched = opencodeSessions.first(where: { !seenSessionIds.contains($0.id) && $0.directory == cwd })
-                            ?? opencodeSessions.first(where: { $0.directory == cwd })
-                        if let matched { sid = matched.id }
-                    }
-                }
-            }
-            let (rtState, baseTitle) = readTitleRuntime(sid: agentKind == "pi" ? "" : sid, tmpDir: tmpDir)
+            let sid = owner
+            let (rtState, baseTitle) = readTitleRuntime(sid: agentKind == "claude" ? sid : "", tmpDir: tmpDir)
             let useITermNative: Bool = {
                 if sid.isEmpty { return true }
                 let nsPath = tmpDir.appendingPathComponent("claude-title-\(sid)/native_status").path
@@ -519,18 +507,16 @@ enum DataCollector {
         }
 
         // B. Keep unmatched tasks visible by TTY, without a guessed jump or approval destination.
-        if let ghosttyResult {
-            let matches = ghosttyMatcher.match(ghosttyAgents, to: ghosttyResult)
+        if ghosttyResult != nil {
             for agent in ghosttyAgents {
-                let tab = matches[agent.pid]
-                let target = tab?.terminalId ?? agent.tty
-                let state = agent.runState ?? tab.flatMap { inferStateFromTitle($0.name) } ?? .done
+                let target = agent.tty
+                let state = agent.runState ?? .done
                 let item = buildTerminalItem(
                     itemId: "ghostty-\(target)",
                     terminalApp: .ghostty,
                     targetId: target,
-                    tabIdx: tab?.tabIdx,
-                    rawName: tab?.name ?? agent.tty,
+                    tabIdx: nil,
+                    rawName: agent.tty,
                     agentKind: agent.agentKind,
                     agentPID: agent.pid,
                     sid: agent.sessionId,
@@ -562,7 +548,7 @@ enum DataCollector {
             let detail = job?.detail ?? (runState == .running ? "后台运行中（无前台终端）" : "后台空闲（无前台终端）")
 
             items.append(AgentTaskItem(
-                id: "bg-\(s.pid)",
+                id: "bg-\(s.pid):\(processStart(s.pid) ?? 0):\(s.sessionId)",
                 sessionId: s.sessionId,
                 channel: channel,
                 modelName: model,
@@ -574,7 +560,7 @@ enum DataCollector {
                 terminalApp: nil,
                 terminalTargetId: nil,
                 orphanPid: s.pid,
-                approvalSession: s.sessionId.isEmpty ? nil : ApprovalSession(client: .claude, id: s.sessionId)
+                approvalSession: ApprovalSession(client: .claude, id: s.sessionId), agentKind: "claude"
             ))
         }
 
@@ -583,13 +569,18 @@ enum DataCollector {
         return items
     }
 
+    // A shared Codex thread may have several independent frontends, but a duplicate
+    // terminal identity is not a second route. Other clients retain their own checks.
     static func uniqueApprovalSessions(in tasks: [AgentTaskItem]) -> Set<ApprovalSession> {
-        let counts = Dictionary(grouping: tasks.compactMap(\.approvalSession), by: { $0 })
+        let groups = Dictionary(grouping: tasks.filter { $0.approvalSession != nil }, by: { $0.approvalSession! })
         let openCode = Dictionary(grouping: tasks.filter { $0.openCode != nil }, by: \.sessionId)
-        return Set(tasks.compactMap { item in
-            guard let session = item.approvalSession, counts[session]?.count == 1,
-                  session.client != .opencode || openCode[item.sessionId]?.count == 1,
-                  item.terminalApp != .ghostty || item.terminalTargetId != nil else { return nil }
+        return Set(groups.compactMap { session, group in
+            guard group.allSatisfy({ $0.terminalApp != .ghostty || $0.terminalTargetId != nil }) else { return nil }
+            if group.count > 1 {
+                guard session.client == .codex, Set(group.compactMap(\.terminalTargetId)).count == group.count,
+                      Set(group.map(\.id)).count == group.count else { return nil }
+            }
+            if session.client == .opencode, let item = group.first, openCode[item.sessionId]?.count != 1 { return nil }
             return session
         })
     }
@@ -597,22 +588,106 @@ enum DataCollector {
     static func applyingApprovals(_ pending: [PendingApproval], to tasks: [AgentTaskItem]) -> [AgentTaskItem] {
         var items = tasks
         let routable = uniqueApprovalSessions(in: items)
-        let approvalsBySession = Dictionary(grouping: pending, by: \.session)
+        var approvalsBySession = Dictionary(grouping: pending, by: \.session)
         for i in items.indices {
             items[i].approvals = []
             guard let session = items[i].approvalSession, routable.contains(session) else { continue }
-            items[i].approvals = approvalsBySession[session] ?? []
+            items[i].approvals = approvalsBySession.removeValue(forKey: session) ?? []
         }
         let order: [TaskRunState: Int] = [.waiting: 0, .failed: 1, .running: 2, .done: 3]
-        return items.sorted { order[$0.displayedState, default: 9] < order[$1.displayedState, default: 9] }
+        return items.enumerated().sorted { lhs, rhs in
+            let left = order[lhs.element.displayedState, default: 9]
+            let right = order[rhs.element.displayedState, default: 9]
+            return left == right ? lhs.offset < rhs.offset : left < right
+        }.map(\.element)
     }
 
     // MARK: - Helpers
 
+    struct ForegroundProcess {
+        let kind: String
+        let pid, parent, group: pid_t
+        let start: UInt64
+    }
+
+    // Collapse only verified headless descendants. A second interactive Pi is ambiguous.
+    static func foregroundOwner(_ candidates: [ForegroundProcess], relays: [pid_t: ForegroundProcess],
+                                verifyChild: (ForegroundProcess, ForegroundProcess) -> Bool = { _, _ in false },
+                                verify: (ForegroundProcess, ForegroundProcess, ForegroundProcess) -> Bool) -> ForegroundProcess? {
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1 {
+            let only = candidates[0]
+            // A partially observed Pi -> mc chain is not a standalone Claude session.
+            if only.kind == "claude", let mc = relays[only.parent],
+               mc.group == only.group, mc.parent == mc.group { return nil }
+            return only
+        }
+        let pis = candidates.filter { $0.kind == "pi" }
+        let leaders = pis.filter { $0.group == $0.pid }
+        guard leaders.count == 1, let pi = leaders.first else { return nil }
+        for helper in pis where helper.pid != pi.pid {
+            guard helper.parent == pi.pid, helper.group == pi.pid, helper.start > pi.start,
+                  verifyChild(pi, helper) else { return nil }
+        }
+        for child in candidates where child.kind != "pi" {
+            guard child.kind == "claude", let mc = relays[child.parent], mc.kind == "mc",
+                  mc.pid == child.parent, let launcher = pis.first(where: { $0.pid == mc.parent }),
+                  mc.group == pi.pid, child.group == pi.pid,
+                  launcher.start < mc.start, mc.start < child.start, verify(launcher, mc, child) else { return nil }
+        }
+        return pi
+    }
+
+    // Match positional argv fields, not substrings in a prompt or environment.
+    static func catPawArguments(_ args: [String]) -> Bool {
+        guard args.count == 12, (args[0] == "-p" || args[0] == "--print"),
+              args[1] == "--model", !args[2].isEmpty else { return false }
+        return args.dropFirst(3).elementsEqual([
+            "--no-session-persistence", "--tools", "", "--setting-sources", "",
+            "--strict-mcp-config", "--disable-slash-commands", "--output-format", "stream-json"
+        ])
+    }
+
+    static func piFallbackReady(pid: pid_t, home: URL) -> Bool {
+        let file = AgentRuntime.directory(home: home).appendingPathComponent("fallback-\(pid)")
+        return currentFile(file, pid: pid) && (try? Data(contentsOf: file)) == Data("terminal-v1".utf8)
+    }
+
+    // Deployment must not drop a live foreground just because a registration
+    // is missing. Compare against the process table, not only visible cards.
+    static func checkBindings() -> Bool {
+        guard let processes = ProcessTable.capture() else { return false }
+        let tasks = loadTasks(processes: processes, detailed: false)
+        let approvals = uniqueApprovalSessions(in: tasks)
+        let foreground = tasks.filter { $0.terminalApp == .iterm2 }
+        let ready = foreground.filter { task in
+            guard let session = task.approvalSession, approvals.contains(session),
+                  let target = task.terminalTargetId, !target.isEmpty else { return false }
+            return verifiedTask(in: foreground, id: task.id, target: target) != nil
+        }
+        let counts = processes.agents.values.reduce(into: [String:Int]()) { $0[$1.kind,default:0] += 1 }
+        let verified = ready.reduce(into: [String:Int]()) { $0[$1.agentKind,default:0] += 1 }
+        for kind in counts.keys.sorted() {
+            print("Foreground \(kind): active=\(counts[kind]!) verified=\(verified[kind,default:0])")
+        }
+        guard let after = ProcessTable.capture(), after.startedAt == processes.startedAt else { return false }
+        return counts == verified && ready.count == foreground.count && !counts.keys.contains("unknown")
+    }
+
+    static func checkPiClients() -> Bool {
+        guard let processes = ProcessTable.capture() else { return false }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let missing = processes.piFronts.filter { !piFallbackReady(pid: $0, home: home) }
+        print("Pi approval fallback: active=\(processes.piFronts.count) unverified=\(missing.count)")
+        return missing.isEmpty
+    }
+
     private struct ProcessTable {
+        var piFronts = Set<pid_t>()
         var parents: [pid_t: pid_t] = [:]
+        var startedAt: [pid_t: UInt64] = [:]
         var terminals: [pid_t: Set<dev_t>] = [:]
-        var agents: [dev_t: (kind: String, pid: pid_t, foreground: Bool)] = [:]
+        var agents: [dev_t: (kind: String, pid: pid_t)] = [:]
 
         static func capture() -> ProcessTable? {
             var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
@@ -623,12 +698,15 @@ enum DataCollector {
             size = rows.count * stride
             guard rows.withUnsafeMutableBytes({ sysctl(&mib, 4, $0.baseAddress, &size, nil, 0) }) == 0 else { return nil }
             var table = ProcessTable()
+            var candidates: [dev_t: [ForegroundProcess]] = [:]
+            var relays: [pid_t: ForegroundProcess] = [:]
             let uid = geteuid()
             for i in 0..<(size / stride) {
                 let proc = rows[i].kp_proc
                 let info = rows[i].kp_eproc
                 guard proc.p_stat != SZOMB else { continue }
                 table.parents[proc.p_pid] = info.e_ppid
+
                 let dev = info.e_tdev
                 guard dev != -1, proc.p_flag & P_CONTROLT != 0 else { continue }
                 table.terminals[info.e_ppid, default: []].insert(dev)
@@ -637,25 +715,103 @@ enum DataCollector {
                 let fg = info.e_pgid == info.e_tpgid
                 // Node's p_comm stays 'node' even after Pi sets its process title to 'pi'.
                 if name == "node", fg, isPiProcess(proc.p_pid) { name = "pi" }
-                guard ["claude", "claude.exe", "codex", "opencode", "pi"].contains(name) else { continue }
-                if let old = table.agents[dev] {
-                    if old.foreground && !fg { continue }
-                    if old.foreground == fg && old.pid < proc.p_pid { continue }
+                if fg && name == "pi" { table.piFronts.insert(proc.p_pid) }
+                guard fg, ["claude", "claude.exe", "codex", "opencode", "pi", "mc"].contains(name) else { continue }
+                let start = UInt64(proc.p_starttime.tv_sec) * 1_000_000 + UInt64(proc.p_starttime.tv_usec)
+                let entry = ForegroundProcess(kind: name == "claude.exe" ? "claude" : name,
+                                              pid: proc.p_pid, parent: info.e_ppid, group: info.e_pgid, start: start)
+                if name == "mc" { relays[entry.pid] = entry; continue }
+                table.startedAt[entry.pid] = start
+                candidates[dev, default: []].append(entry)
+            }
+            for (dev, group) in candidates {
+                let owner = foregroundOwner(group, relays: relays, verifyChild: { leader, helper in
+                    verifiedPiChild(leader, helper, dev: dev)
+                }) { launcher, mc, child in
+                    verifiedHelper(launcher, mc, child, dev: dev)
                 }
-                table.agents[dev] = (name == "claude.exe" ? "claude" : name, proc.p_pid, fg)
+                if let owner, owner.kind == "pi" {
+                    for helper in group where helper.kind == "pi" && helper.pid != owner.pid {
+                        table.piFronts.remove(helper.pid)
+                    }
+                }
+                table.agents[dev] = owner.map { ($0.kind, $0.pid) } ?? ("unknown", 0)
             }
             return table
         }
 
-        private static func isPiProcess(_ pid: pid_t) -> Bool {
+        static func processArgs(_ pid: pid_t) -> (argc: Int, bytes: ArraySlice<UInt8>)? {
             var mib = [CTL_KERN, KERN_PROCARGS2, pid]
             var size = 0
-            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4, size <= 1_048_576 else { return false }
+            guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4, size <= 1_048_576 else { return nil }
             var bytes = [UInt8](repeating: 0, count: size)
-            guard bytes.withUnsafeMutableBytes({ sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }) == 0 else { return false }
-            // argc, executable path, NUL padding, argv[0]. Never match a later argument.
+            guard bytes.withUnsafeMutableBytes({ sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }) == 0,
+                  size > 4 else { return nil }
+            let argc = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
             let path = bytes.prefix(size).dropFirst(MemoryLayout<Int32>.size)
-            return path.drop(while: { $0 != 0 }).drop(while: { $0 == 0 }).starts(with: [112, 105, 0])
+            return (Int(argc), path.drop(while: { $0 != 0 }).drop(while: { $0 == 0 }))
+        }
+
+        private static func isPiProcess(_ pid: pid_t) -> Bool {
+            processArgs(pid)?.bytes.starts(with: [112, 105, 0]) == true
+        }
+
+        private static func sameFront(_ entry: ForegroundProcess, dev: dev_t) -> Bool {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            return proc_pidinfo(entry.pid, PROC_PIDTBSDINFO, 0, &info, size) == size &&
+                info.pbi_status != UInt32(SZOMB) && info.pbi_ppid == entry.parent &&
+                info.e_tdev == UInt32(bitPattern: dev) && info.pbi_pgid == entry.group && info.e_tpgid == entry.group &&
+                info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec == entry.start
+        }
+
+        private static func characterDevice(_ pid: pid_t, _ fd: Int32, _ device: dev_t) -> Bool {
+            var v = vnode_fdinfowithpath()
+            let length = Int32(MemoryLayout.size(ofValue: v))
+            return proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &v, length) == length &&
+                v.pvip.vip_vi.vi_stat.vst_mode & S_IFMT == S_IFCHR &&
+                v.pvip.vip_vi.vi_stat.vst_rdev == UInt32(bitPattern: device)
+        }
+
+        private static func unixSocket(_ pid: pid_t, _ fd: Int32) -> Bool {
+            var s = socket_fdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: s))
+            return proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &s, size) == size && s.psi.soi_family == AF_UNIX
+        }
+
+        // Pi's subagent uses spawn(..., stdio: ["ignore","pipe","pipe"]).
+        // process.title overwrites argv, so arguments alone cannot establish this relationship.
+        private static func verifiedPiChild(_ leader: ForegroundProcess, _ child: ForegroundProcess, dev: dev_t) -> Bool {
+            var parentPath = [UInt8](repeating: 0, count: 4096)
+            var childPath = parentPath
+            var null = stat()
+            let n = proc_pidpath(leader.pid, &parentPath, UInt32(parentPath.count))
+            guard n > 0, proc_pidpath(child.pid, &childPath, UInt32(childPath.count)) == n,
+                  parentPath.prefix(Int(n)).elementsEqual(childPath.prefix(Int(n))),
+                  isPiProcess(leader.pid), isPiProcess(child.pid),
+                  stat("/dev/null", &null) == 0, characterDevice(child.pid, 0, null.st_rdev),
+                  unixSocket(child.pid, 1), unixSocket(child.pid, 2),
+                  (0...2).allSatisfy({ characterDevice(leader.pid, Int32($0), dev) }) else { return false }
+            return sameFront(leader, dev: dev) && sameFront(child, dev: dev)
+        }
+
+        // Only the known CatPaw launcher is eligible; never infer ownership from a PID ordering.
+        private static func verifiedHelper(_ pi: ForegroundProcess, _ mc: ForegroundProcess,
+                                           _ child: ForegroundProcess, dev: dev_t) -> Bool {
+            var path = [UInt8](repeating: 0, count: 4096)
+            let n = proc_pidpath(mc.pid, &path, UInt32(path.count))
+            guard n > 0, path.prefix(Int(n)).elementsEqual("/usr/local/bin/mc".utf8),
+                  let raw = processArgs(child.pid), raw.argc >= 13 else { return false }
+            // Stop before the system prompt; preserve empty option values.
+            let argv = raw.bytes.split(separator: 0, maxSplits: 13, omittingEmptySubsequences: false)
+            guard argv.count == 14, catPawArguments(argv.dropFirst().prefix(12).map { String(decoding: $0, as: UTF8.self) }) else { return false }
+
+            for fd: Int32 in 0...2 {
+                // Headless Pi launchers were verified against their own leader above.
+                if pi.group == pi.pid && !characterDevice(pi.pid, fd, dev) { return false }
+                guard unixSocket(mc.pid, fd), unixSocket(child.pid, fd) else { return false }
+            }
+            return [pi, mc, child].allSatisfy { sameFront($0, dev: dev) }
         }
 
         func agent(on tty: String) -> (String, pid_t)? {
@@ -663,7 +819,7 @@ enum DataCollector {
             var device = stat()
             guard name.hasPrefix("tty"), !name.contains("/"), stat("/dev/" + name, &device) == 0,
                   let agent = agents[device.st_rdev] else { return nil }
-            return (agent.kind, agent.pid)
+            return agent
         }
     }
 
@@ -863,29 +1019,6 @@ enum DataCollector {
         }.sorted()
         guard !ttys.isEmpty else { return [] }
 
-        // Fallback index: scan existing claude-title-*/tty files for sessions started before title-status.sh update
-        var fallbackByTTY: [String: [String]] = [:]
-        var direct: [String: String] = [:]
-        var needsFallback = false
-        for tty in ttys where !["opencode", "pi"].contains(processes.agent(on: tty)?.0 ?? "") {
-            let file = tmpDir.appendingPathComponent("claude-title-tty-" + tty)
-            let sid = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if sid.isEmpty { needsFallback = true } else { direct[tty] = sid }
-        }
-        if needsFallback,
-           let dirs = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
-            for d in dirs where d.lastPathComponent.hasPrefix("claude-title-") && !d.lastPathComponent.hasPrefix("claude-title-owner-") && !d.lastPathComponent.hasPrefix("claude-title-tty-") {
-                let ttyFile = d.appendingPathComponent("tty")
-                guard let raw = try? String(contentsOf: ttyFile, encoding: .utf8) else { continue }
-                let shortTTY = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/dev/", with: "")
-                guard !shortTTY.isEmpty else { continue }
-                let sid = String(d.lastPathComponent.dropFirst("claude-title-".count))
-                guard direct[shortTTY] == nil, ttys.contains(shortTTY),
-                      let (_, pid) = processes.agent(on: shortTTY),
-                      let valid = ghosttySession(sid, tty: shortTTY, pid: pid, tmpDir: tmpDir) else { continue }
-                fallbackByTTY[shortTTY, default: []].append(valid)
-            }
-        }
 
         var result: [GhosttyTTYAgent] = []
         for shortTTY in ttys {
@@ -897,13 +1030,7 @@ enum DataCollector {
                                               baseTitle: URL(fileURLWithPath: cwd).lastPathComponent, cwd: cwd, runState: runtime?.taskState))
                 continue
             }
-            let sid: String
-            if let owner = direct[shortTTY] {
-                sid = ghosttySession(owner, tty: shortTTY, pid: agentPid, tmpDir: tmpDir) ?? ""
-            } else {
-                let owners = fallbackByTTY[shortTTY] ?? []
-                sid = owners.count == 1 ? owners[0] : ""
-            }
+            let sid = nativeSession(kind: agentKind, pid: agentPid, target: "-", runtime: nil, claude: claudeSessions) ?? ""
             let (runState, baseTitle) = readTitleRuntime(sid: sid, tmpDir: tmpDir)
             var cwd = claudeSessions.first(where: { $0.sessionId == sid })?.cwd ?? ""
             if cwd.isEmpty {
@@ -990,7 +1117,7 @@ enum DataCollector {
         }
     }
 
-    private static func it2List(_ it2: String, _ entity: String) -> [[String: Any]]? {
+    static func it2List(_ it2: String, _ entity: String) -> [[String: Any]]? {
         guard let output = runIT2(it2, [entity, "list", "--json"]) else { return nil }
         return (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [[String: Any]]
     }
@@ -1024,75 +1151,85 @@ enum DataCollector {
         case failed(String)
     }
 
-    static func buildITermSendArgs(sessionId: String, text: String) -> [[String]] {
+    static func buildITermSendArgs(sessionId: String, text: String, bracketedPaste: Bool = false) -> [[String]] {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sessionId.isEmpty, !normalized.isEmpty else { return [] }
+        let payload = bracketedPaste ? "\u{1B}[200~\(normalized)\u{1B}[201~" : normalized
         return [
-            ["session", "send", "--session", sessionId, "--", normalized],
+            ["session", "send", "--session", sessionId, "--", payload],
             ["session", "send", "--session", sessionId, "--", "\r"]
         ]
     }
 
-    static func sendToITermSession(uniqueId: String, text: String, completion: @escaping @Sendable (TerminalSendResult) -> Void) {
-        let payloads = buildITermSendArgs(sessionId: uniqueId, text: text)
-        guard payloads.count == 2 else {
+    // Never reuse a card for another process/session, even if the iTerm identifier survived.
+    static func currentTask(id: String, target: String? = nil, kind: String? = nil, sid: String? = nil) -> AgentTaskItem? {
+        verifiedTask(in: collect(detailed: false).tasks, id: id, target: target, kind: kind, sid: sid)
+    }
+
+    static func verifiedTask(in tasks: [AgentTaskItem], id: String, target: String? = nil,
+                             kind: String? = nil, sid: String? = nil) -> AgentTaskItem? {
+        guard let task = tasks.first(where: { $0.id == id }),
+              !task.sessionId.isEmpty, task.terminalTargetId != nil,
+              target == nil || task.terminalTargetId == target,
+              kind == nil || task.agentKind == kind, sid == nil || task.sessionId == sid,
+              tasks.filter({ $0.terminalTargetId == task.terminalTargetId && $0.terminalApp == task.terminalApp }).count == 1 else { return nil }
+        return task
+    }
+
+    static func sendToITermSession(uniqueId: String, taskID: String, text: String, bracketedPaste: Bool = false, completion: @escaping @Sendable (TerminalSendResult) -> Void) {
+        sendCommandsToITermSession(uniqueId: uniqueId, taskID: taskID, commands: [text], bracketedPaste: bracketedPaste, completion: completion)
+    }
+
+    static func sendCommandsToITermSession(uniqueId: String, taskID: String, commands: [String], bracketedPaste: Bool = false, completion: @escaping @Sendable (TerminalSendResult) -> Void) {
+        let batches = commands.map { buildITermSendArgs(sessionId: uniqueId, text: $0, bracketedPaste: bracketedPaste) }
+        guard !batches.isEmpty, batches.allSatisfy({ $0.count == 2 }) else {
             completion(.failed("消息内容为空"))
             return
         }
-        let cleaned = payloads[0].last ?? ""
         DispatchQueue.global(qos: .userInitiated).async {
             guard !NSRunningApplication.runningApplications(withBundleIdentifier: "com.googlecode.iterm2").isEmpty else {
                 completion(.failed("iTerm2 未运行"))
                 return
             }
-            if let it2 = it2BinaryPath,
-               runIT2(it2, payloads[0]) != nil {
-                // Wait past TUI paste-burst suppression windows (e.g. Codex paste_burst.rs) before sending CR to submit.
+            guard let it2 = it2BinaryPath else {
+                completion(.failed("无法安全确认发送目标：it2 不可用"))
+                return
+            }
+            guard CodexRecovery.live.beginSend(uniqueId) else {
+                completion(.failed("正在核验终端，未发送"))
+                return
+            }
+            defer { CodexRecovery.live.endSend(uniqueId) }
+            for (index, payloads) in batches.enumerated() {
+                if index > 0 {
+                    Thread.sleep(forTimeInterval: 0.35)
+                }
+                guard currentTask(id: taskID, target: uniqueId) != nil else {
+                    completion(.failed("会话已切换或未绑定，未发送"))
+                    return
+                }
+                guard runIT2(it2, payloads[0]) != nil else {
+                    completion(.failed("写入结果未知，请检查终端；未自动重发"))
+                    return
+                }
                 Thread.sleep(forTimeInterval: 0.30)
-                if runIT2(it2, payloads[1]) != nil {
-                    completion(.sent)
+                guard currentTask(id: taskID, target: uniqueId) != nil,
+                      runIT2(it2, payloads[1]) != nil else {
+                    completion(.failed("文字可能已写入，但无法确认提交，请检查终端"))
                     return
                 }
             }
-            completion(sendToITermSessionViaAppleScript(uniqueId: uniqueId, text: cleaned))
+            completion(.sent)
         }
-    }
-
-    private static func sendToITermSessionViaAppleScript(uniqueId: String, text: String) -> TerminalSendResult {
-        let safeID = appleScriptString(uniqueId)
-        let safeText = appleScriptString(text)
-        let script = """
-        tell application "iTerm2"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    repeat with s in sessions of t
-                        if unique id of s is "\(safeID)" then
-                            tell s
-                                write text "\(safeText)" without newline
-                                delay 0.30
-                                write text ""
-                            end tell
-                            return "sent"
-                        end if
-                    end repeat
-                end repeat
-            end repeat
-            return "not-found"
-        end tell
-        """
-        guard let out = runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            return .failed("发送失败，请检查 iTerm2 权限或会话状态")
-        }
-        return out == "sent" ? .sent : .failed("未找到对应 iTerm2 会话，请确认标签页仍打开")
     }
 
     // MARK: - Recent Agent Replies (Claude / Codex / OpenCode / Pi)
 
     static func loadRecentAgentReplies(agentKind: String, sessionId: String, limit: Int = 3,
                                        completion: @escaping @Sendable ([String]) -> Void) {
-        guard !sessionId.isEmpty, limit > 0 else {
+        guard validHistoryKey(agentKind.lowercased(), sessionId), limit > 0 else {
             completion([])
             return
         }
@@ -1105,13 +1242,13 @@ enum DataCollector {
                 let db = home.appendingPathComponent(".local/share/opencode/opencode.db")
                 replies = extractOpenCodeAssistantReplies(dbURL: db, sessionId: sessionId, limit: limit)
             case "codex":
-                let path = loadCodexThreads(home: home, ids: [sessionId])[sessionId]?.rolloutPath
-                replies = path.map { extractRecentAssistantReplies(fromJSONL: $0, kind: "codex", limit: limit) } ?? []
+                replies = codexHistory(home: home, sessionId: sessionId, limit: limit, repliesOnly: true)
+                    .messages.reversed().map(\.text)
             case "pi":
                 let path = findPiTranscript(sid: sessionId, home: home)
                 replies = path.map { extractRecentAssistantReplies(fromJSONL: $0, kind: "pi", limit: limit) } ?? []
             default:
-                let path = findClaudeTranscript(sid: sessionId, cwd: nil, home: home)
+                let path = collectionLock.withLock { findClaudeTranscript(sid: sessionId, cwd: nil, home: home) }
                 replies = path.map { extractRecentAssistantReplies(fromJSONL: $0, kind: "claude", limit: limit) } ?? []
             }
             completion(replies)
@@ -1253,6 +1390,156 @@ enum DataCollector {
 
     // MARK: - Paginated Session History (Terminal-style: oldest -> newest, lazy load upward)
 
+    // Read-only catalog. No dependency on terminal snapshots, runtime leases or approval state.
+    struct HistoryEntry: Identifiable, Equatable, Sendable {
+        let kind: String
+        let sessionId: String
+        let project: String
+        let title: String
+        let updated: Int64 // Unix milliseconds
+        let archived: Bool
+        var id: String { kind + ":" + sessionId }
+
+        func matches(kind filter: String, query: String, since: Int64) -> Bool {
+            (filter.isEmpty || kind == filter) && updated >= since &&
+                (query.isEmpty || [project, title, sessionId].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    static func validHistoryKey(_ kind: String, _ id: String) -> Bool {
+        ["pi", "claude", "opencode", "codex"].contains(kind) && !id.isEmpty &&
+            id.utf8.count <= 256 && id.utf8.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+            }
+    }
+
+    private static let historyQueue = DispatchQueue(label: "observer.history-index", qos: .utility)
+    static func loadHistoryIndex(_ completion: @escaping @Sendable ([HistoryEntry]) -> Void) {
+        historyQueue.async { completion(historyIndex(home: FileManager.default.homeDirectoryForCurrentUser)) }
+    }
+
+    static func historyIndex(home: URL) -> [HistoryEntry] {
+        var entries: [HistoryEntry] = []
+        func append(_ kind: String, _ sid: String, _ cwd: String, _ label: String, _ updated: Int64, _ archived: Bool = false) {
+            guard validHistoryKey(kind, sid) else { return }
+            let title = label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let project = cwd.hasPrefix(home.path + "/") ? "~" + cwd.dropFirst(home.path.count) : cwd
+            entries.append(HistoryEntry(kind: kind, sessionId: sid, project: project,
+                title: title.isEmpty ? "\(kind) · \(sid.prefix(8))" : String(title.prefix(100)),
+                updated: updated, archived: archived))
+        }
+        // Legacy interactive rows can have NULL thread_source and has_user_event=0.
+        let codex = home.appendingPathComponent(".codex/state_5.sqlite")
+        let codexSQL = """
+            SELECT id, cwd, COALESCE(NULLIF(TRIM(name),''), title, ''), updated_at, archived
+            FROM threads WHERE (thread_source IS NULL OR thread_source IN ('user','voice_chat','realtime_voice'))
+            AND source IN ('cli','vscode','appServer','app_server') AND agent_role IS NULL
+            AND attached_thread_parent_id IS NULL
+            """
+        for row in SessionDatabase().rows(at: codex, sql: codexSQL) where row.count == 5 {
+            append("codex", row[0], row[1], row[2], (Int64(row[3]) ?? 0) * 1000, row[4] == "1")
+        }
+        let opencode = home.appendingPathComponent(".local/share/opencode/opencode.db")
+        let ocSQL = """
+            SELECT id, directory, title, time_updated, time_archived IS NOT NULL
+            FROM session_v2 WHERE parent_id IS NULL
+            """
+        for row in SessionDatabase().rows(at: opencode, sql: ocSQL) where row.count == 5 {
+            append("opencode", row[0], row[1], row[2], Int64(row[3]) ?? 0, row[4] == "1")
+        }
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey, .contentModificationDateKey]
+        for (kind, folder) in [("pi", ".pi/agent/sessions"), ("claude", ".claude/projects")] {
+            let root = home.appendingPathComponent(folder)
+            // Only project-level transcripts, never nested subagents or linked directories.
+            for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? [] {
+                guard let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      info.isDirectory == true, info.isSymbolicLink == false else { continue }
+                for file in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? []
+                    where file.pathExtension == "jsonl" {
+                    guard let info = try? file.resourceValues(forKeys: keys), info.isRegularFile == true,
+                          info.isSymbolicLink == false, let modified = info.contentModificationDate,
+                          let header = historyHeader(file, kind: kind) else { continue }
+                    append(kind, header.id, header.cwd.isEmpty ? dir.lastPathComponent : header.cwd,
+                           header.title, Int64(modified.timeIntervalSince1970 * 1000))
+                }
+            }
+        }
+        // Never choose a different transcript for the same ID by file enumeration order.
+        let counts = Dictionary(grouping: entries, by: \.id)
+        return entries.filter { counts[$0.id]?.count == 1 }.sorted {
+            $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
+        }
+    }
+
+    // 32 KiB is an I/O chunk, not a JSON record boundary. Keep at most one
+    // incomplete record, skip pathological lines whole and resume at the next LF.
+    private static func readHeaderLines(_ handle: FileHandle, visit: (Data) -> Bool) throws {
+        var pending = Data()
+        var oversized = false
+        var remaining = 24
+        while remaining > 0 {
+            guard let data = try handle.read(upToCount: 32768), !data.isEmpty else {
+                if !oversized && !pending.isEmpty { _ = visit(pending) }
+                return
+            }
+            var start = data.startIndex
+            while start < data.endIndex {
+                let end = data[start...].firstIndex(of: 10) ?? data.endIndex
+                if !oversized {
+                    if pending.count + (end - start) > 8 * 1024 * 1024 {
+                        oversized = true
+                        pending.removeAll()
+                    } else {
+                        pending.append(contentsOf: data[start..<end])
+                    }
+                }
+                if end == data.endIndex { break }
+                if !pending.isEmpty || oversized {
+                    remaining -= 1
+                    if !oversized && !visit(pending) { return }
+                    if remaining == 0 { return }
+                }
+                pending.removeAll(keepingCapacity: true)
+                oversized = false
+                start = end + 1
+            }
+        }
+    }
+
+    private static func historyHeader(_ file: URL, kind: String) -> (id: String, cwd: String, title: String)? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        let stem = file.deletingPathExtension().lastPathComponent
+        var sid = "", project = "", title = ""
+        var reject = false
+        do {
+            try readHeaderLines(handle) { line in
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return true }
+                let type = obj["type"] as? String
+                if obj["isSidechain"] as? Bool == true || obj["isSubagent"] as? Bool == true {
+                    reject = true
+                    return false
+                }
+                if kind == "pi" {
+                    if type == "session", let id = obj["id"] as? String {
+                        guard stem == id || stem.hasSuffix("_" + id) else { reject = true; return false }
+                        sid = id
+                    }
+                    if type == "session_info" { title = obj["name"] as? String ?? title }
+                } else {
+                    if let id = obj["sessionId"] as? String, id == stem { sid = id }
+                    if type == "custom-title" { title = obj["customTitle"] as? String ?? title }
+                    if type == "ai-title", title.isEmpty { title = obj["aiTitle"] as? String ?? title }
+                }
+                if project.isEmpty { project = obj["cwd"] as? String ?? "" }
+                return true
+            }
+        } catch { return nil }
+        guard !reject, !sid.isEmpty else { return nil }
+        return (sid, project, title)
+    }
+
     struct SessionHistoryMessage: Equatable, Sendable {
         let role: String // "user" or "assistant"
         let text: String
@@ -1268,7 +1555,7 @@ enum DataCollector {
                                    completion: @escaping @Sendable (SessionHistoryPage) -> Void) {
         let safeBefore = max(0, before)
         let safeLimit = min(max(1, limit), 40)
-        guard !sessionId.isEmpty else {
+        guard validHistoryKey(agentKind.lowercased(), sessionId) else {
             completion(SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false))
             return
         }
@@ -1281,20 +1568,98 @@ enum DataCollector {
                 let db = home.appendingPathComponent(".local/share/opencode/opencode.db")
                 page = extractOpenCodeSessionHistory(dbURL: db, sessionId: sessionId, before: safeBefore, limit: safeLimit)
             case "codex":
-                let path = loadCodexThreads(home: home, ids: [sessionId])[sessionId]?.rolloutPath
-                page = path.map { extractJSONLSessionHistory(from: $0, kind: "codex", before: safeBefore, limit: safeLimit) }
-                    ?? SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false)
+                page = codexHistory(home: home, sessionId: sessionId, before: safeBefore, limit: safeLimit)
             case "pi":
                 let path = findPiTranscript(sid: sessionId, home: home)
                 page = path.map { extractJSONLSessionHistory(from: $0, kind: "pi", before: safeBefore, limit: safeLimit) }
                     ?? SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false)
             default:
-                let path = findClaudeTranscript(sid: sessionId, cwd: nil, home: home)
+                let path = collectionLock.withLock { findClaudeTranscript(sid: sessionId, cwd: nil, home: home) }
                 page = path.map { extractJSONLSessionHistory(from: $0, kind: "claude", before: safeBefore, limit: safeLimit) }
                     ?? SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false)
             }
             completion(page)
         }
+    }
+
+    // Read one source for the whole page. In paginated mode the original rollout
+    // may have been removed. Never append its messages to the SQLite projection.
+    static func codexHistory(home: URL, sessionId: String, before: Int = 0,
+                             limit: Int = 12, repliesOnly: Bool = false) -> SessionHistoryPage {
+        let offset = max(0, before)
+        let count = min(max(1, limit), 40)
+        let empty = SessionHistoryPage(messages: [], nextBefore: offset, hasMore: false)
+        guard validHistoryKey("codex", sessionId) else { return empty }
+        let dir = home.appendingPathComponent(".codex")
+        let index = dir.appendingPathComponent("state_5.sqlite")
+        let db = SessionDatabase()
+        var row = db.rows(at: index, sql: "SELECT rollout_path, history_mode FROM threads WHERE id=?", ids: [sessionId]).first
+        if row == nil {
+            // Older releases do not have history_mode.
+            row = db.rows(at: index, sql: "SELECT rollout_path, '' FROM threads WHERE id=?", ids: [sessionId]).first
+        }
+        guard let row, row.count == 2 else { return empty }
+        if row[1] == "paginated" || row[0].isEmpty || !FileManager.default.fileExists(atPath: row[0]),
+           let page = codexPage(at: dir.appendingPathComponent("thread_history_1.sqlite"),
+                                sessionId: sessionId, offset: offset, count: count, repliesOnly: repliesOnly) {
+            return page
+        }
+        guard !row[0].isEmpty else { return empty }
+        if repliesOnly {
+            let latest = extractRecentAssistantReplies(fromJSONL: row[0], kind: "codex", limit: count)
+            return SessionHistoryPage(messages: latest.reversed().map { .init(role: "assistant", text: $0) },
+                                      nextBefore: latest.count, hasMore: false)
+        }
+        return extractJSONLSessionHistory(from: row[0], kind: "codex", before: offset, limit: count)
+    }
+
+    // nil means there is no usable projection. An exhausted page is a valid
+    // (non-nil) result, not permission to start reading from another source.
+    private static func codexPage(at url: URL, sessionId: String, offset: Int,
+                                  count: Int, repliesOnly: Bool) -> SessionHistoryPage? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        sqlite3_busy_timeout(db, 50)
+        let types = repliesOnly ? "item_type = 'agentMessage'" : "item_type IN ('userMessage','agentMessage')"
+        let sql = """
+            SELECT item_type, item_json FROM thread_items
+            WHERE thread_id = ? AND \(types) ORDER BY rollout_ordinal DESC
+            """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 1, sessionId, -1, transient) == SQLITE_OK else { return nil }
+        var skipped = 0
+        var messages: [SessionHistoryMessage] = []
+        var more = false
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { return nil }
+            guard let typePtr = sqlite3_column_text(stmt, 0),
+                  let bytes = sqlite3_column_blob(stmt, 1) else { continue }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 1)))
+            let type = String(cString: typePtr)
+            guard let item = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  item["type"] as? String == type else { continue }
+            let text: String
+            if type == "userMessage" {
+                let parts = item["content"] as? [[String: Any]] ?? []
+                let raw = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                    .joined(separator: "\n")
+                text = cleanUserMessage(raw) ?? ""
+            } else {
+                text = formatReplyPreview(item["text"] as? String ?? "", maxChars: repliesOnly ? 600 : 8000)
+            }
+            guard !text.isEmpty else { continue }
+            if skipped < offset { skipped += 1; continue }
+            if messages.count == count { more = true; break }
+            messages.append(.init(role: type == "userMessage" ? "user" : "assistant", text: text))
+        }
+        guard skipped > 0 || !messages.isEmpty else { return nil }
+        return SessionHistoryPage(messages: messages.reversed(), nextBefore: offset + messages.count, hasMore: more)
     }
 
     static func extractJSONLSessionHistory(from path: String, kind: String, before: Int = 0, limit: Int = 12) -> SessionHistoryPage {
@@ -1304,6 +1669,9 @@ enum DataCollector {
             return SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false)
         }
         let lines = data.split(separator: 10)
+        guard safeBefore <= lines.count else {
+            return SessionHistoryPage(messages: [], nextBefore: safeBefore, hasMore: false)
+        }
         let needed = safeBefore + safeLimit + 1 // +1 to detect hasMore accurately
         var newestFirst: [SessionHistoryMessage] = []
         var seenClaudeAssistantIDs = Set<String>()
@@ -1588,6 +1956,216 @@ enum DataCollector {
         } ?? (model, effort)
     }
 
+    // MARK: - Model switching
+
+    // Builds the command(s) typed into an idle iTerm2 session; model names come from modelCatalog.
+    static func modelSwitchCommand(agentKind: String, model: String) -> String? {
+        modelSwitchCommands(agentKind: agentKind, model: model, reasoning: nil)?.first
+    }
+
+    static func modelSwitchCommands(agentKind: String, model: String, reasoning: String? = nil) -> [String]? {
+        let name = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/[]")
+        guard !name.isEmpty, name.count <= 120, name.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+
+        let effort: String?
+        if let raw = reasoning?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let effortAllowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+            guard raw.count <= 32, raw.unicodeScalars.allSatisfy({ effortAllowed.contains($0) }) else { return nil }
+            effort = raw
+        } else {
+            effort = nil
+        }
+
+        switch agentKind.lowercased() {
+        case "pi":
+            // Pi expects provider/model so the name cannot resolve to another provider.
+            guard name.contains("/") else { return nil }
+            return effort.map { ["/model \(name)", "/thinking \($0)"] } ?? ["/model \(name)"]
+        case "codex":
+            return effort.map { ["/model \(name) --reasoning=\($0)"] } ?? ["/model \(name)"]
+        case "claude":
+            return effort.map { ["/model \(name)", "/effort \($0)"] } ?? ["/model \(name)"]
+        default:
+            return nil
+        }
+    }
+
+    static func piSkipThinkingMarkerURL(sessionId: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL? {
+        guard !sessionId.isEmpty, sessionId.utf8.count <= 256,
+              sessionId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return nil }
+        return AgentRuntime.directory(home: home).appendingPathComponent("pi-skip-thinking-\(sessionId).json")
+    }
+
+    static func markPiSkipThinkingPrompt(sessionId: String, model: String, ttlSeconds: TimeInterval = 5,
+                                         now: Date = Date(), home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        guard let url = piSkipThinkingMarkerURL(sessionId: sessionId, home: home) else { return }
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let payload: [String: Any] = [
+            "model": model,
+            "expiresAt": Int64((now.timeIntervalSince1970 + ttlSeconds) * 1000),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        try? data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    static func clearPiSkipThinkingPrompt(sessionId: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        guard let url = piSkipThinkingMarkerURL(sessionId: sessionId, home: home) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func modelCatalog(agentKind: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [ModelOption] {
+        switch agentKind.lowercased() {
+        case "claude": return claudeModelCatalog(home: home)
+        case "codex": return codexModelCatalog(home: home)
+        case "pi": return piModelCatalog(home: home)
+        default: return []
+        }
+    }
+
+    // These loaders run on the web queue, so they read files directly instead of the collectionLock cache.
+    private static func readJSONFile(_ url: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func dedupModels(_ options: [ModelOption]) -> [ModelOption] {
+        var result: [ModelOption] = []
+        var indexByID: [String: Int] = [:]
+        for option in options where !option.id.isEmpty {
+            if let existing = indexByID[option.id] {
+                if result[existing].reasoningLevels.isEmpty && !option.reasoningLevels.isEmpty {
+                    result[existing] = ModelOption(id: result[existing].id, label: result[existing].label, reasoningLevels: option.reasoningLevels)
+                }
+            } else {
+                indexByID[option.id] = result.count
+                result.append(option)
+            }
+        }
+        return result
+    }
+
+    private static let claudeDefaultReasoningLevels = ["low", "medium", "high", "max"]
+    private static let piExtendedThinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    private static let catpawDefaultReasoningLevels = ["low", "medium", "high", "xhigh", "max"]
+
+    private static func piReasoningLevels(for item: [String: Any]) -> [String] {
+        guard (item["reasoning"] as? Bool) == true else { return [] }
+        let map = item["thinkingLevelMap"] as? [String: Any]
+        let levels = piExtendedThinkingLevels.filter { level in
+            if let map, let mapped = map[level] {
+                return !(mapped is NSNull)
+            }
+            if level == "xhigh" || level == "max" {
+                return false
+            }
+            return true
+        }
+        return levels.count > 1 ? levels : []
+    }
+
+    private static func claudeModelCatalog(home: URL) -> [ModelOption] {
+        var options: [ModelOption] = []
+        if let dict = readJSONFile(home.appendingPathComponent(".claude/settings.json")) {
+            if let picker = dict["modelPicker"] as? [String: Any], let list = picker["options"] as? [[String: Any]] {
+                for item in list {
+                    guard let model = item["model"] as? String, !model.isEmpty else { continue }
+                    let name = (item["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? model
+                    options.append(ModelOption(id: model, label: name, reasoningLevels: claudeDefaultReasoningLevels))
+                }
+            }
+            if let current = dict["model"] as? String, !current.isEmpty {
+                options.append(ModelOption(id: current, label: current, reasoningLevels: claudeDefaultReasoningLevels))
+            }
+        }
+        return dedupModels(options)
+    }
+
+    private static func codexModelCatalog(home: URL) -> [ModelOption] {
+        guard let dict = readJSONFile(home.appendingPathComponent(".codex/models_cache.json")),
+              let models = dict["models"] as? [[String: Any]] else { return [] }
+        let sorted = models.sorted {
+            ($0["priority"] as? Int ?? Int.max) < ($1["priority"] as? Int ?? Int.max)
+        }
+        var options: [ModelOption] = []
+        for item in sorted {
+            let visibility = (item["visibility"] as? String) ?? "list"
+            guard visibility == "list",
+                  let slug = (item["slug"] as? String) ?? (item["id"] as? String),
+                  !slug.isEmpty else { continue }
+            let name = (item["display_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? slug
+            var levels: [String] = []
+            if let rawLevels = item["supported_reasoning_levels"] as? [Any] {
+                for entry in rawLevels {
+                    if let s = entry as? String, !s.isEmpty {
+                        levels.append(s)
+                    } else if let obj = entry as? [String: Any], let s = obj["effort"] as? String, !s.isEmpty {
+                        levels.append(s)
+                    }
+                }
+            }
+            options.append(ModelOption(id: slug, label: name, reasoningLevels: levels))
+        }
+        return dedupModels(options)
+    }
+
+    private static func piModelCatalog(home: URL) -> [ModelOption] {
+        var options: [ModelOption] = []
+        if let dict = readJSONFile(home.appendingPathComponent(".pi/agent/models.json")),
+           let providers = dict["providers"] as? [String: Any] {
+            for provider in providers.keys.sorted() {
+                guard let cfg = providers[provider] as? [String: Any] else { continue }
+                if let list = cfg["models"] as? [[String: Any]] {
+                    for item in list {
+                        guard let id = item["id"] as? String, !id.isEmpty else { continue }
+                        let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+                        options.append(ModelOption(id: "\(provider)/\(id)", label: "\(provider) · \(name)",
+                                                   reasoningLevels: piReasoningLevels(for: item)))
+                    }
+                }
+                if let overrides = cfg["modelOverrides"] as? [String: Any] {
+                    for id in overrides.keys.sorted() {
+                        options.append(ModelOption(id: "\(provider)/\(id)", label: "\(provider) · \(id)"))
+                    }
+                }
+            }
+        }
+        if let dict = readJSONFile(home.appendingPathComponent(".pi/agent/models-store.json")) {
+            for provider in dict.keys.sorted() {
+                guard let cfg = dict[provider] as? [String: Any], let list = cfg["models"] as? [[String: Any]] else { continue }
+                for item in list {
+                    guard let id = item["id"] as? String, !id.isEmpty else { continue }
+                    let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+                    options.append(ModelOption(id: "\(provider)/\(id)", label: "\(provider) · \(name)",
+                                               reasoningLevels: piReasoningLevels(for: item)))
+                }
+            }
+        }
+        if let text = try? String(contentsOf: home.appendingPathComponent(".pi/agent/extensions/catpaw.ts"), encoding: .utf8) {
+            for id in catpawModelIDs(in: text) {
+                options.append(ModelOption(id: "catpaw/\(id)", label: "catpaw · \(id)",
+                                           reasoningLevels: catpawDefaultReasoningLevels))
+            }
+        }
+        return dedupModels(options)
+    }
+
+    private static func catpawModelIDs(in text: String) -> [String] {
+        guard let start = text.range(of: "const ids = ["),
+              let end = text.range(of: "];", range: start.upperBound..<text.endIndex) else { return [] }
+        var ids: [String] = []
+        var rest = text[start.upperBound..<end.lowerBound]
+        while let open = rest.firstIndex(of: "\""),
+              let close = rest[rest.index(after: open)...].firstIndex(of: "\"") {
+            let id = String(rest[rest.index(after: open)..<close])
+            if !id.isEmpty, id.count <= 80 { ids.append(id) }
+            rest = rest[rest.index(after: close)...]
+        }
+        return ids
+    }
+
     // Access is serialized by collectionLock. data_version only compares reads on the same connection.
     final class SessionDatabase {
         private var db: OpaquePointer?
@@ -1710,18 +2288,26 @@ enum DataCollector {
         }
     }
 
-    private static func currentFile(_ file: URL, pid: pid_t) -> Bool {
+    static func currentFile(_ file: URL, pid: pid_t, maxAge: TimeInterval? = nil) -> Bool {
         var sb = stat()
         var info = proc_bsdinfo()
         let bytes = Int32(MemoryLayout.size(ofValue: info))
         guard lstat(file.path, &sb) == 0, sb.st_mode & S_IFMT == S_IFREG, sb.st_uid == geteuid(),
-              sb.st_size <= 4096, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes else { return false }
+              sb.st_size <= 4096, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes,
+              info.pbi_status != UInt32(SZOMB) else { return false }
+        if let maxAge {
+            let age = Date().timeIntervalSince1970 - Double(sb.st_mtimespec.tv_sec)
+                - Double(sb.st_mtimespec.tv_nsec) / 1_000_000_000
+            guard age >= -1, age <= maxAge else { return false }
+        }
         return (sb.st_mtimespec.tv_sec, sb.st_mtimespec.tv_nsec / 1000) >= (Int(info.pbi_start_tvsec), Int(info.pbi_start_tvusec))
     }
 
     struct AgentRuntime: Decodable, Equatable {
         enum State: String, Decodable { case waiting, running, done, idle, error }
         let sessionID: String
+        let version: Int?
+        let terminalID, epoch: String?
         let state: State
         let cwd, title, summary, provider, model, effort: String?
 
@@ -1753,6 +2339,7 @@ enum DataCollector {
             guard currentFile(file, pid: pid),
                   let data = try? Data(contentsOf: file),
                   let runtime = try? JSONDecoder().decode(Self.self, from: data),
+                  runtime.version == nil || (runtime.version == 2 && validID(runtime.epoch ?? "") && currentFile(file, pid: pid, maxAge: 60)),
                   !pi || !runtime.sessionID.isEmpty,
                   runtime.sessionID.utf8.count <= 256,
                   runtime.sessionID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return nil }
@@ -1818,6 +2405,89 @@ enum DataCollector {
         return list
     }
 
+    static func recoveryFront(_ lease: CodexRegistration, start: UInt64) -> Bool {
+        guard let owner = ProcessTable.capture()?.agent(on: lease.tty),
+              owner.0 == "codex", owner.1 == lease.pid,
+              let raw = ProcessTable.processArgs(lease.pid), raw.argc >= 7 else { return false }
+        // Read just the launch prefix, never a positional message or the environment.
+        let argv = raw.bytes.split(separator: 0, maxSplits: 8, omittingEmptySubsequences: false)
+        let i = argv.count > 1 && (argv[1].elementsEqual("resume".utf8) || argv[1].elementsEqual("fork".utf8)) ? 2 : 1
+        guard raw.argc >= i+6, argv.count >= i+6,
+              argv[i].elementsEqual("--remote".utf8), argv[i+1].elementsEqual("unix://".utf8),
+              argv[i+2].elementsEqual("-C".utf8), argv[i+4].elementsEqual("--profile".utf8),
+              argv[i+5].elementsEqual("ato-frontend-\(lease.slot)".utf8) else { return false }
+        var info = proc_bsdinfo(), device = stat()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        return stat(lease.tty, &device) == 0 && proc_pidinfo(lease.pid, PROC_PIDTBSDINFO, 0, &info, size) == size
+            && info.pbi_uid == geteuid() && info.e_tdev == UInt32(bitPattern: device.st_rdev)
+            && info.pbi_pgid == lease.pid && info.e_tpgid == lease.pid
+            && processStart(lease.pid) == start
+    }
+
+    static func processStart(_ pid: pid_t) -> UInt64? {
+        var info = proc_bsdinfo()
+        let bytes = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes else { return nil }
+        return UInt64(info.pbi_start_tvsec) * 1_000_000 + UInt64(info.pbi_start_tvusec)
+    }
+
+    static func validID(_ sid: String) -> Bool {
+        !sid.isEmpty && sid.utf8.count <= 256 && sid.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+    }
+
+    struct CodexRegistration: Decodable {
+        let pid: pid_t
+        let slot: Int
+        let terminalID, tty, instance: String
+        let sessionID, epoch: String?
+        let publisher: pid_t?
+
+        static func current(home: URL, pid: pid_t, tty: String, target: String) -> Self? {
+            let folder = AgentRuntime.directory(home: home)
+            func read(_ name: String, ttl: TimeInterval? = nil) -> Self? {
+                let file = folder.appendingPathComponent(name)
+                guard currentFile(file, pid: pid, maxAge: ttl),
+                      let data = try? Data(contentsOf: file) else { return nil }
+                return try? JSONDecoder().decode(Self.self, from: data)
+            }
+            // Match the publisher's continuity window. A newly touched but
+            // unconfirmed file has an empty epoch and fails matches() below.
+            let freshness: TimeInterval = 4
+            guard let view = read("codex-\(pid).json", ttl: freshness),
+                  let provider = view.publisher, provider > 1,
+                  currentFile(folder.appendingPathComponent("codex-\(pid).json"), pid: provider, maxAge: freshness),
+                  let lease = read("codex-slot-\(view.slot).json"), view.matches(lease, pid: pid, tty: tty, target: target)
+            else { return nil }
+            return view
+        }
+
+        func matches(_ lease: Self, pid: pid_t, tty: String, target: String) -> Bool {
+            guard let sid = sessionID, validHistoryKey("codex", sid), let epoch, validID(epoch) else { return false }
+            return pid == self.pid && pid == lease.pid && slot == lease.slot && (1...16).contains(slot)
+                && validID(instance) && instance == lease.instance && terminalID == target && lease.terminalID == target
+                && self.tty == lease.tty && self.tty == (tty.hasPrefix("/dev/") ? tty : "/dev/" + tty)
+        }
+    }
+
+    static func nativeSession(kind: String, pid: pid_t, target: String,
+                              runtime: AgentRuntime?, claude: [ClaudeSessionMeta]) -> String? {
+        switch kind {
+        case "pi", "opencode":
+            // Legacy files remain readable for history, never as an action route.
+            guard let runtime, runtime.version == 2, validID(runtime.sessionID),
+                  validID(runtime.epoch ?? ""), !target.isEmpty, runtime.terminalID == target else { return nil }
+            return runtime.sessionID
+        case "claude":
+            let fronts = claude.filter { $0.pid == pid && $0.kind != "bg" }
+            guard fronts.count == 1, let front = fronts.first else { return nil }
+            guard let job = front.parkedJobId, !job.isEmpty else { return front.sessionId }
+            let jobs = claude.filter { $0.kind == "bg" && $0.jobId == job }
+            guard jobs.count == 1, claude.filter({ $0.parkedJobId == job }).count == 1 else { return nil }
+            return jobs.first?.sessionId
+        default: return nil
+        }
+    }
+
     private struct CodexThread {
         let model: String
         let effort: String
@@ -1839,7 +2509,7 @@ enum DataCollector {
         return map
     }
 
-    private struct ClaudeSessionMeta {
+    struct ClaudeSessionMeta {
         let pid: Int32
         let sessionId: String
         let cwd: String
@@ -1855,9 +2525,10 @@ enum DataCollector {
         guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [] }
         var out: [ClaudeSessionMeta] = []
         for f in files where f.pathExtension == "json" {
-            guard let d = json(f),
-                  let pidNum = d["pid"] as? NSNumber,
-                  let sid = d["sessionId"] as? String else { continue }
+            guard let pid = pid_t(f.deletingPathExtension().lastPathComponent), pid > 0,
+                  currentFile(f, pid: pid), let d = json(f),
+                  let pidNum = d["pid"] as? NSNumber, pidNum.int32Value == pid,
+                  let sid = d["sessionId"] as? String, validHistoryKey("claude",sid) else { continue }
             out.append(ClaudeSessionMeta(
                 pid: pidNum.int32Value,
                 sessionId: sid,
@@ -2245,13 +2916,16 @@ enum DataCollector {
 
     // Pre-fetch iTerm2's single-use auth cookie in-process via NSAppleScript so `it2`
     // skips spawning `/usr/bin/osascript` (which otherwise burns LaunchServices ASNs).
-    private static func runIT2(_ path: String, _ args: [String]) -> String? {
+    static func runIT2(_ path: String, _ args: [String], beforeLaunch: (() -> Bool)? = nil) -> String? {
         if let raw = runAppleScript(#"tell application "iTerm2" to request cookie and key for app named "it2""#) {
             let parts = raw.split(separator: " ", maxSplits: 1).map(String.init)
             if parts.count == 2 {
+                guard beforeLaunch?() != false else { return nil }
                 return runCmd(path, args, extraEnv: ["ITERM2_COOKIE": parts[0], "ITERM2_KEY": parts[1]])
             }
         }
+        // Recovery cannot wait for an interactive authentication fallback.
+        guard beforeLaunch == nil else { return nil }
         return runCmd(path, args)
     }
 

@@ -3,14 +3,17 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="AgentTaskObserver"
-BUILD_APP="$DIR/$APP_NAME.app"
-INSTALL_APP="/Applications/$APP_NAME.app"
-
-rm -rf "$BUILD_APP"
+# Each build gets its own private directory. Building never replaces a running bundle.
+[[ $# == 0 ]] || { echo 'build.sh takes no installation arguments' >&2; exit 2; }
+OUT=$(mktemp -d "$DIR/.build.XXXXXXXX")
+BUILD_APP="$OUT/$APP_NAME.app"
+INPUTS=$(/usr/bin/python3 -I "$DIR/deploy.py" --inputs)
+ICON_ROOT=$(mktemp -d)
+trap 'rm -rf -- "$ICON_ROOT"' EXIT
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 
 swiftc -O -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
-  "$DIR/DataCollector.swift" "$DIR/PanelUI.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
+  "$DIR/DataCollector.swift" "$DIR/CodexRecovery.swift" "$DIR/PinnedSessionsStore.swift" "$DIR/PanelUI.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
@@ -30,6 +33,8 @@ cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
     <string>6.0</string>
     <key>CFBundleName</key>
     <string>AgentTaskObserver</string>
+    <key>ObserverDeploymentProtocol</key>
+    <integer>1</integer>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -45,7 +50,7 @@ cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
 EOF
 
 # Build macOS AppIcon.icns from AppIcon-source.png with clean transparent squircle mask
-ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+ICONSET_DIR="$ICON_ROOT/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 swift - "$DIR/AppIcon-source.png" "$ICONSET_DIR/icon_1024.png" <<'SWIFT'
 import AppKit
@@ -90,15 +95,12 @@ done
 sips -z 192 192 "$ICONSET_DIR/icon_1024.png" --out "$BUILD_APP/Contents/Resources/AppIcon-web.png" >/dev/null
 rm -f "$ICONSET_DIR/icon_1024.png"
 iconutil -c icns "$ICONSET_DIR" -o "$BUILD_APP/Contents/Resources/AppIcon.icns"
-rm -rf "$(dirname "$ICONSET_DIR")"
 
 # Codex 通道用的官方图标（任务卡片和额度栏里显示）以及网页版资源，要先放进去再签名
 cp "$DIR/Codex-icon.png" "$DIR/iTerm-icon.png" "$DIR/Ghostty-icon.png" "$DIR/web.html" "$BUILD_APP/Contents/Resources/"
 
 codesign --force --deep --sign - "$BUILD_APP"
+codesign --verify --deep --strict "$BUILD_APP"
 "$BUILD_APP/Contents/MacOS/$APP_NAME" --self-test
-
-rm -rf "$INSTALL_APP"
-cp -R "$BUILD_APP" "$INSTALL_APP"
-touch "$INSTALL_APP"
-echo "Installed: $INSTALL_APP"
+/usr/bin/python3 -I "$DIR/deploy.py" --seal "$OUT" "$INPUTS"
+echo "Built only: $BUILD_APP"

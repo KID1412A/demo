@@ -6,12 +6,36 @@ enum DockEdge: String {
 
 @MainActor
 final class ObserverModel: ObservableObject {
-    @Published var snapshot = DashboardSnapshot(quotas: [], tasks: [], updatedAt: Date())
+    @Published var snapshot = DashboardSnapshot(quotas: [], tasks: [], updatedAt: Date()) {
+        didSet { notifyBannerLayoutIfNeeded() }
+    }
+    // Keep the unmerged collected order so unpinning restores a task's original slot immediately.
+    private var baseSnapshot: DashboardSnapshot?
+    var onBannerLayoutChanged: (() -> Void)?
+    private var lastBannerLayoutKey: (count: Int, hasApprovals: Bool, layout: BannerLayoutMode) = (-1, false, .auto)
+
+    private func notifyBannerLayoutIfNeeded() {
+        let key = (filteredTasks.count, hasPendingApprovals, bannerLayout)
+        if key != lastBannerLayoutKey {
+            lastBannerLayoutKey = key
+            onBannerLayoutChanged?()
+        }
+    }
+
+    var pendingApprovals: [(task: AgentTaskItem, request: PendingApproval)] {
+        snapshot.tasks.flatMap { task in
+            task.approvals.map { (task: task, request: $0) }
+        }
+    }
+
+    var hasPendingApprovals: Bool { !pendingApprovals.isEmpty }
     @Published var dockEdge: DockEdge = .none {
         didSet { if timer != nil { updatePolling() } }
     }
     @Published var isDockPressed = false
     @Published var isMaximized: Bool = false
+    @Published var windowStyle: WindowStyleMode = .standard
+    @Published private(set) var pinnedSessionKeys: Set<String> = []
     @Published var preventIdleSleep: Bool = UserDefaults.standard.object(forKey: SleepSchedule.enabledKey) as? Bool ?? true
     @Published var sleepScheduleEnabled: Bool = UserDefaults.standard.object(forKey: SleepSchedule.scheduleEnabledKey) as? Bool ?? false
     @Published var sleepStartMinute: Int = UserDefaults.standard.object(forKey: SleepSchedule.startMinuteKey) as? Int ?? SleepSchedule.defaultStartMinute
@@ -24,14 +48,26 @@ final class ObserverModel: ObservableObject {
     }
 
     private var clearRefreshNotice: Task<Void, Never>?
-    @Published var selectedTerminal: TerminalApp? = nil
-    @Published var selectedChannel: AgentChannel? = nil
-    @Published var selectedState: TaskRunState? = nil
+    @Published var selectedTerminal: TerminalApp? = nil {
+        didSet { notifyBannerLayoutIfNeeded() }
+    }
+    @Published var selectedChannel: AgentChannel? = nil {
+        didSet { notifyBannerLayoutIfNeeded() }
+    }
+    @Published var selectedState: TaskRunState? = nil {
+        didSet { notifyBannerLayoutIfNeeded() }
+    }
     @Published var maxColumns: Int = 1 {
         didSet {
             let clamped = min(max(maxColumns, 1), 10)
             if clamped != maxColumns { maxColumns = clamped; return }
             UserDefaults.standard.set(clamped, forKey: "AgentTaskObserver.maxColumns")
+        }
+    }
+    @Published var bannerLayout: BannerLayoutMode = .auto {
+        didSet {
+            UserDefaults.standard.set(bannerLayout.rawValue, forKey: BannerLayoutMode.defaultsKey)
+            notifyBannerLayoutIfNeeded()
         }
     }
     // 最大化时的显示大小倍数，和 maxColumns 一样记住上次的选择
@@ -108,6 +144,31 @@ final class ObserverModel: ObservableObject {
         if Self.displayScales.contains(savedScale) {
             displayScale = savedScale
         }
+        if let rawBanner = UserDefaults.standard.string(forKey: BannerLayoutMode.defaultsKey),
+           let savedBanner = BannerLayoutMode(rawValue: rawBanner) {
+            bannerLayout = savedBanner
+        }
+        pinnedSessionKeys = PinnedSessionsStore.shared.keys()
+    }
+
+    func isPinned(_ task: AgentTaskItem) -> Bool {
+        guard let key = SessionPinning.key(for: task) else { return false }
+        return pinnedSessionKeys.contains(key)
+    }
+
+    func togglePin(_ task: AgentTaskItem) -> (pinned: Bool, saved: Bool)? {
+        guard SessionPinning.key(for: task) != nil else { return nil }
+        let result = PinnedSessionsStore.shared.toggle(task)
+        if result.saved {
+            pinnedSessionKeys = PinnedSessionsStore.shared.keys()
+            publish(baseSnapshot ?? snapshot)
+        }
+        return result
+    }
+
+    func refreshPins() {
+        pinnedSessionKeys = PinnedSessionsStore.shared.keys()
+        publish(baseSnapshot ?? snapshot)
     }
 
     func toggleTerminalFilter(_ term: TerminalApp) {
@@ -152,9 +213,12 @@ final class ObserverModel: ObservableObject {
 
     private func openCodeChanged(_ change: DataCollector.OpenCodeChange) {
         if isRefreshing { changesDuringScan[change.pid] = change }
-        var tasks = snapshot.tasks
+        let source = baseSnapshot ?? snapshot
+        var tasks = source.tasks
         if change.apply(to: &tasks) {
-            publish(DashboardSnapshot(quotas: snapshot.quotas, tasks: tasks, updatedAt: Date()))
+            let updated = DashboardSnapshot(quotas: source.quotas, tasks: tasks, updatedAt: Date())
+            baseSnapshot = updated
+            publish(updated)
         } else if !isRefreshing {
             refresh()
         }
@@ -177,7 +241,7 @@ final class ObserverModel: ObservableObject {
             let snap = DataCollector.collect(detailed: detailed)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                PermissionBridge.live.publishSessions(DataCollector.uniqueApprovalSessions(in: snap.tasks))
+                PermissionBridge.live.publishTasks(snap.tasks)
                 waiters.forEach { $0() }
                 // An older in-flight snapshot must not undo an event that was already displayed.
                 var tasks = snap.tasks
@@ -186,7 +250,9 @@ final class ObserverModel: ObservableObject {
                     if !change.apply(to: &tasks) { rescan = true }
                 }
                 self.changesDuringScan.removeAll()
-                self.publish(DashboardSnapshot(quotas: snap.quotas, tasks: tasks, updatedAt: snap.updatedAt))
+                let collected = DashboardSnapshot(quotas: snap.quotas, tasks: tasks, updatedAt: snap.updatedAt)
+                self.baseSnapshot = collected
+                self.publish(collected)
                 self.isRefreshing = false
                 if rescan || !self.collectionWaiters.isEmpty || (!detailed && self.needsDetails) {
                     self.refresh()
@@ -205,12 +271,13 @@ final class ObserverModel: ObservableObject {
     }
 
     func refreshApprovals() {
-        publish(snapshot)
+        publish(baseSnapshot ?? snapshot)
     }
 
     private func publish(_ snap: DashboardSnapshot) {
         // Use live requests even when the collection began before a grant or cancellation.
-        let tasks = DataCollector.applyingApprovals(PermissionBridge.live.pendingRequests(), to: snap.tasks)
+        let liveTasks = DataCollector.applyingApprovals(PermissionBridge.live.pendingRequests(), to: snap.tasks)
+        let tasks = PinnedSessionsStore.shared.merging(liveTasks)
         let previousTasks = snapshot.tasks
         let previousApprovalIDs = Set(previousTasks.flatMap { $0.approvals.map(\.id) })
         if tasks != previousTasks || snap.quotas != snapshot.quotas {
@@ -307,11 +374,14 @@ struct ObserverRootView: View {
     let onToggleMaximize: () -> Void
     let onExpand: () -> Void
     let onClose: () -> Void
+    var onSelectWindowStyle: (WindowStyleMode) -> Void = { _ in }
     var onInputActiveChanged: (Bool) -> Void = { _ in }
     var onOpenWebUI: () -> Void = {}
     var onCopyWebURL: () -> String = { "" }
+    var onShowPairingQR: () -> Void = {}
     var webModeProvider: () -> WebAccessMode = { .privateLAN }
     var onSelectWebMode: (WebAccessMode) -> Void = { _ in }
+    var onRotateToken: () -> Void = {}
     var preventIdleSleepProvider: () -> Bool = { true }
     var onTogglePreventIdleSleep: () -> Void = {}
     var onConfigureSleepSchedule: () -> Void = {}
@@ -320,6 +390,7 @@ struct ObserverRootView: View {
     @State private var jumpingTaskID: String?
     @State private var jumpNotice: (taskID: String, sessionID: String, text: String)?
     @State private var actionNotice: (id: UUID, text: String)?
+    @State private var showSessionHistory = false
     @State private var replyingTaskID: String?
     @State private var replyDraft: String = ""
     @State private var sendingTaskID: String?
@@ -327,12 +398,23 @@ struct ObserverRootView: View {
     @State private var recentReplies: [String] = []
     @State private var loadingReplies: Bool = false
     @State private var hoveringSleepBtn: Bool = false
+    @State private var selectedApprovalID: UUID?
+    @State private var pinMenuTaskID: String?
     @FocusState private var replyFieldFocused: Bool
 
+    private var isBannerMode: Bool { !model.isMaximized && model.windowStyle.isBanner }
+
     @discardableResult
-    private func showNotice(_ text: String) -> UUID {
+    private func showNotice(_ text: String, autoDismiss: Bool = true) -> UUID {
         let id = UUID()
         actionNotice = (id, text)
+        if autoDismiss {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                if actionNotice?.id == id {
+                    actionNotice = nil
+                }
+            }
+        }
         return id
     }
 
@@ -360,12 +442,34 @@ struct ObserverRootView: View {
                 closeQuickReply()
             }
         }
+        .sheet(isPresented: $showSessionHistory) { SessionHistoryBrowser() }
         .contextMenu {
             if model.isDocked {
                 Button("展开面板", action: onExpand)
             } else {
                 Button("最小化贴边", action: onMinimize)
                 Button(model.isMaximized ? "还原窗口" : "最大化铺满", action: onToggleMaximize)
+                Menu("窗口样式（\(model.isMaximized ? "最大化" : model.windowStyle.label)）") {
+                    ForEach(WindowStyleMode.presets, id: \.rawValue) { style in
+                        let selected = !model.isMaximized && model.windowStyle == style
+                        Button((selected ? "✓ " : "") + "\(style.label)（置顶）") {
+                            onSelectWindowStyle(style)
+                        }
+                    }
+                    if model.isMaximized || model.windowStyle == .custom {
+                        Divider()
+                        Text(model.isMaximized ? "当前：最大化（不置顶）" : "当前：自由尺寸（不置顶）")
+                    }
+                }
+                if isBannerMode {
+                    Menu("横幅布局（\(model.bannerLayout.label)）") {
+                        ForEach(BannerLayoutMode.allOptions, id: \.self) { option in
+                            Button((model.bannerLayout == option ? "✓ " : "") + option.label) {
+                                model.bannerLayout = option
+                            }
+                        }
+                    }
+                }
                 if model.hasActiveFilter {
                     Button("清除筛选（显示全部任务）") { model.clearAllFilters() }
                 }
@@ -380,9 +484,14 @@ struct ObserverRootView: View {
                 }
             }
             Button("在浏览器打开网页版", action: onOpenWebUI)
+            Button("显示手机配对二维码…", action: onShowPairingQR)
             Button("拷贝手机访问地址（当前模式）") {
                 let url = onCopyWebURL()
-                if !url.isEmpty { showNotice("已拷贝当前模式访问地址（含令牌）") }
+                if !url.isEmpty { showNotice("已拷贝访问地址（一次性配对码，2 分钟内有效）") }
+            }
+            Button("轮换访问令牌（旧令牌立即失效）") {
+                onRotateToken()
+                showNotice("已轮换访问令牌，请重新拷贝访问地址")
             }
             Button((model.preventIdleSleep ? "✓ " : "") + "锁屏防休眠（保持手机在线）") {
                 onTogglePreventIdleSleep()
@@ -392,6 +501,7 @@ struct ObserverRootView: View {
                    ? "设置防休眠时间段（\(SleepSchedule.rangeLabel(startMinute: model.sleepStartMinute, endMinute: model.sleepEndMinute))）…"
                    : "设置防休眠时间段（当前全天）…", action: onConfigureSleepSchedule)
             Divider()
+            Button("全部历史会话") { showSessionHistory = true }
             Button(model.manualRefresh == .running ? "刷新中…" : "立即刷新") { model.refreshManually() }
                 .disabled(model.manualRefresh == .running)
             Button("退出 AgentTaskObserver", action: onClose)
@@ -407,8 +517,10 @@ struct ObserverRootView: View {
                 terminalStrip
                 Divider().background(Color.white.opacity(0.10))
             }
-            quotaStrip
-            Divider().background(Color.white.opacity(0.10))
+            if !isBannerMode {
+                quotaStrip
+                Divider().background(Color.white.opacity(0.10))
+            }
             if let refresh = model.manualRefresh {
                 Label(refresh == .running ? "正在刷新…" : "已刷新",
                       systemImage: refresh == .running ? "arrow.clockwise" : "checkmark")
@@ -428,10 +540,18 @@ struct ObserverRootView: View {
                 .font(.system(size: scaled(11)))
                 .padding(8)
             }
+            if isBannerMode && model.windowStyle == .bottomBanner && model.hasPendingApprovals {
+                bannerApprovalBar
+                Divider().background(Color.white.opacity(0.14))
+            }
             taskGridArea
+            if isBannerMode && model.windowStyle == .topBanner && model.hasPendingApprovals {
+                Divider().background(Color.white.opacity(0.14))
+                bannerApprovalBar
+            }
         }
         .background(
-            RoundedRectangle(cornerRadius: model.isMaximized ? 8 : 14, style: .continuous)
+            RoundedRectangle(cornerRadius: model.isMaximized ? 8 : (model.windowStyle.isBanner ? 10 : 14), style: .continuous)
                 .fill(
                     LinearGradient(
                         colors: [Color(red: 0.12, green: 0.13, blue: 0.17), Color(red: 0.07, green: 0.08, blue: 0.11)],
@@ -441,7 +561,7 @@ struct ObserverRootView: View {
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: model.isMaximized ? 8 : 14, style: .continuous)
+            RoundedRectangle(cornerRadius: model.isMaximized ? 8 : (model.windowStyle.isBanner ? 10 : 14), style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.5), radius: 12, y: 5)
@@ -449,18 +569,32 @@ struct ObserverRootView: View {
     }
 
     private var titleBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
+        ViewThatFits(in: .horizontal) {
+            titleBarContents(compact: false)
+            titleBarContents(compact: true)
+        }
+        .frame(height: isBannerMode ? 42 : 36)
+        .background(Color.white.opacity(0.03))
+    }
+
+    private func titleBarContents(compact: Bool) -> some View {
+        HStack(spacing: compact ? 3 : 8) {
+            HStack(spacing: compact ? 3 : 5) {
                 let titleFailedCount = model.taskCount(for: .failed)
-                statPill(state: .running, color: Color(red: 0.22, green: 0.86, blue: 0.48), label: "运行", count: model.taskCount(for: .running))
-                statPill(state: .waiting, color: Color(red: 0.98, green: 0.78, blue: 0.20), label: "等待", count: model.taskCount(for: .waiting))
-                statPill(state: .done, color: Color.gray.opacity(0.75), label: "完成", count: model.taskCount(for: .done))
+                statPill(compact: compact, state: .running, color: Color(red: 0.22, green: 0.86, blue: 0.48), label: "运行", count: model.taskCount(for: .running))
+                statPill(compact: compact, state: .waiting, color: Color(red: 0.98, green: 0.78, blue: 0.20), label: "等待", count: model.taskCount(for: .waiting))
+                statPill(compact: compact, state: .done, color: Color.gray.opacity(0.75), label: "完成", count: model.taskCount(for: .done))
                 if titleFailedCount > 0 || model.selectedState == .failed {
-                    statPill(state: .failed, color: .red, label: "失败", count: titleFailedCount)
+                    statPill(compact: compact, state: .failed, color: .red, label: "失败", count: titleFailedCount)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: compact ? 2 : 6)
+
+            if isBannerMode {
+                bannerQuotaPills
+                Spacer(minLength: 6)
+            }
 
             // Column selector when maximized (1..10 items per row, default 1 list mode)
             if model.isMaximized {
@@ -495,8 +629,8 @@ struct ObserverRootView: View {
                 .help("最大化时的显示大小：任务卡片和顶部两个栏的字、图标一起放大")
             }
 
-            // Active terminal / channel / state filter clear button
-            if model.hasActiveFilter {
+            // In compact mode, clearing filters is in the same menu as history.
+            if model.hasActiveFilter && !compact {
                 let parts = model.activeFilterLabels
                 Button(action: { model.clearAllFilters() }) {
                     HStack(spacing: 3) {
@@ -514,7 +648,7 @@ struct ObserverRootView: View {
             }
 
             // Prevent idle sleep toggle + Minimize / Maximize / Close
-            HStack(spacing: 6) {
+            HStack(spacing: compact ? 3 : 6) {
                 let sleepActive = model.isSleepAssertionActive
                 let sleepPausedBySchedule = model.preventIdleSleep && model.sleepScheduleEnabled && !sleepActive
                 let sleepIcon = !model.preventIdleSleep ? "moon.zzz.fill" : (sleepPausedBySchedule ? "clock.fill" : "cup.and.saucer.fill")
@@ -535,6 +669,69 @@ struct ObserverRootView: View {
                         ? "锁屏防休眠：生效中 \(rangeText)（左键关闭，右键改时段）"
                         : "锁屏防休眠：时段外暂停 \(rangeText)（右键改时段）"
                 }()
+
+                if !compact {
+                    Button { showSessionHistory = true } label: {
+                        Label("全部历史会话", systemImage: "clock.arrow.circlepath").labelStyle(.iconOnly)
+                    }.buttonStyle(.plain).help("全部历史会话")
+                }
+                Menu {
+                    if compact {
+                        Button("全部历史会话") { showSessionHistory = true }
+                        if model.hasActiveFilter {
+                            Button("清除筛选（显示全部任务）") { model.clearAllFilters() }
+                        }
+                        Divider()
+                    }
+                    ForEach(WindowStyleMode.presets, id: \.rawValue) { style in
+                        let selected = !model.isMaximized && model.windowStyle == style
+                        Button {
+                            onSelectWindowStyle(style)
+                        } label: {
+                            Label(
+                                (selected ? "✓ " : "") + "\(style.label)（置顶）",
+                                systemImage: style.iconName
+                            )
+                        }
+                    }
+                    if isBannerMode {
+                        Divider()
+                        Menu("横幅布局（\(model.bannerLayout.label)）") {
+                            ForEach(BannerLayoutMode.allOptions, id: \.self) { option in
+                                Button((model.bannerLayout == option ? "✓ " : "") + option.label) {
+                                    model.bannerLayout = option
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    if model.isMaximized {
+                        Text("当前：最大化（不置顶）")
+                    } else if model.windowStyle == .custom {
+                        Text("当前：自由尺寸（不置顶）")
+                    } else {
+                        Text("拖拽边缘缩放后自动转为自由尺寸（不置顶）")
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: compact ? "ellipsis.circle" : model.isMaximized ? "arrow.up.left.and.arrow.down.right" : model.windowStyle.iconName)
+                            .font(.system(size: 10, weight: .semibold))
+                        if !model.isMaximized && model.windowStyle.isPreset {
+                            Circle()
+                                .fill(Color.cyan.opacity(0.85))
+                                .frame(width: 4, height: 4)
+                        }
+                    }
+                    .foregroundColor(!model.isMaximized && model.windowStyle.isPreset ? .white.opacity(0.88) : .white.opacity(0.52))
+                    .frame(width: 26, height: 18)
+                    .background(Capsule().fill(Color.white.opacity(!model.isMaximized && model.windowStyle.isPreset ? 0.12 : 0.06)))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8).allowsHitTesting(false))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(compact ? "更多：历史会话、窗口样式与筛选" : "窗口样式：当前为\(model.isMaximized ? "最大化（不置顶）" : "\(model.windowStyle.label)（\(model.windowStyle.floatsAboveOthers ? "置顶" : "不置顶")）")")
+                .accessibilityLabel(compact ? "历史会话与窗口菜单" : "切换窗口样式")
 
                 Button(action: onTogglePreventIdleSleep) {
                     Image(systemName: sleepIcon)
@@ -583,31 +780,43 @@ struct ObserverRootView: View {
                 windowBtn(icon: "xmark", color: Color(red: 0.98, green: 0.36, blue: 0.32), help: "关闭退出", action: onClose)
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 36)
-        .background(Color.white.opacity(0.03))
+        .padding(.horizontal, compact ? 6 : 12)
     }
 
-    private func statPill(state: TaskRunState, color: Color, label: String, count: Int) -> some View {
+    private func statPill(compact: Bool, state: TaskRunState, color: Color, label: String, count: Int) -> some View {
         let isSelected = model.selectedState == state
+        let icon: String
+        switch state {
+        case .running: icon = "play.fill"
+        case .waiting: icon = "pause.fill"
+        case .done: icon = "checkmark"
+        case .failed: icon = "exclamationmark.triangle.fill"
+        }
         return Button(action: { model.toggleStateFilter(state) }) {
-            // 状态文字直接用状态色，不再只靠圆点颜色区分；空间不够时先压缩这里
-            Text("\(label) \(count)")
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundColor(isSelected ? .white : color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(isSelected ? color.opacity(0.28) : Color.white.opacity(0.07)))
+            HStack(spacing: compact ? 2 : 5) {
+                if compact {
+                    Image(systemName: icon).font(.system(size: 8, weight: .bold)).accessibilityHidden(true)
+                } else {
+                    Text(label)
+                }
+                Text(verbatim: String(count))
+            }
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .foregroundColor(isSelected ? .white : color)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, compact ? 3 : 6)
+            .padding(.vertical, compact ? 4 : 2)
+            .background(Capsule().fill(isSelected ? color.opacity(0.28) : Color.white.opacity(0.07)))
                 .overlay(
                     Capsule().strokeBorder(isSelected ? color.opacity(0.92) : Color.clear, lineWidth: 1.2)
                 )
                 .opacity(model.selectedState == nil || isSelected ? 1.0 : 0.55)
         }
         .buttonStyle(PanelPressStyle(cornerRadius: 9))
+        .accessibilityLabel("\(label) \(count)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help("\(state.rawValue)（\(count) 个任务，点击\(isSelected ? "显示全部状态" : "仅看此状态任务")）")
-        .layoutPriority(-1)
     }
 
     private func windowBtn(icon: String, color: Color, help: String, action: @escaping () -> Void) -> some View {
@@ -759,37 +968,147 @@ struct ObserverRootView: View {
         .padding(.vertical, scaled(8))
     }
 
-    // MARK: - Task List / Grid Area (Default 1 per row; Maximized supports 1..10 per row)
+    // MARK: - Task List / Grid Area (Auto multi-column when widened/banner; Maximized supports 1..10 per row)
 
-    private var gridColumns: [GridItem] {
-        let cols = model.isMaximized ? model.maxColumns : 1
-        return Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: max(1, cols))
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let cols = WindowGeometry.autoColumns(
+            for: width,
+            isMaximized: model.isMaximized,
+            isBanner: isBannerMode,
+            bannerLayout: model.bannerLayout,
+            maxColumns: model.maxColumns
+        )
+        return Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: cols)
     }
 
     private var taskGridArea: some View {
-        ScrollView(.vertical, showsIndicators: true) {
+        GeometryReader { geo in
             let list = model.filteredTasks
             if list.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: scaled(26)))
-                        .foregroundColor(.white.opacity(0.25))
-                    Text({
-                        let parts = model.activeFilterLabels
-                        return parts.isEmpty ? "当前无活跃终端 Agent 会话" : "当前没有 \(parts.joined(separator: " + ")) 的活跃会话"
-                    }())
-                        .font(.system(size: scaled(12)))
-                        .foregroundColor(.white.opacity(0.48))
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 48)
-            } else {
-                LazyVGrid(columns: gridColumns, spacing: 8) {
-                    ForEach(list) { item in
-                        taskCard(item)
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 8) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: scaled(26)))
+                            .foregroundColor(.white.opacity(0.25))
+                        Text({
+                            let parts = model.activeFilterLabels
+                            return parts.isEmpty ? "当前无活跃终端 Agent 会话" : "当前没有 \(parts.joined(separator: " + ")) 的活跃会话"
+                        }())
+                            .font(.system(size: scaled(12)))
+                            .foregroundColor(.white.opacity(0.48))
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
                 }
-                .padding(10)
+            } else if isBannerMode && model.bannerLayout == .singleRow {
+                let approvalList = list.filter { !$0.approvals.isEmpty }
+                let pinnedList = list.filter { $0.approvals.isEmpty && model.isPinned($0) }
+                let normalList = list.filter { $0.approvals.isEmpty && !model.isPinned($0) }
+                let dividerCount = (approvalList.isEmpty ? 0 : (!pinnedList.isEmpty || !normalList.isEmpty ? 1 : 0))
+                    + (!pinnedList.isEmpty && !normalList.isEmpty ? 1 : 0)
+                let count = max(1, list.count)
+                let dividerSpace = CGFloat(dividerCount) * 12
+                let fitWidth = (geo.size.width - 20 - dividerSpace - CGFloat(count - 1) * 10) / CGFloat(count)
+                let cardWidth = max(280, fitWidth)
+                ScrollView(.horizontal, showsIndicators: true) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(approvalList) { item in
+                            taskCard(item)
+                                .frame(width: cardWidth)
+                        }
+                        if !approvalList.isEmpty && (!pinnedList.isEmpty || !normalList.isEmpty) {
+                            Rectangle()
+                                .fill(Color(red: 1.00, green: 0.78, blue: 0.20).opacity(0.45))
+                                .frame(width: 1.5)
+                                .padding(.vertical, 6)
+                                .allowsHitTesting(false)
+                        }
+                        ForEach(pinnedList) { item in
+                            taskCard(item)
+                                .frame(width: cardWidth)
+                        }
+                        if !pinnedList.isEmpty && !normalList.isEmpty {
+                            Rectangle()
+                                .fill(Color(red: 0.98, green: 0.80, blue: 0.30).opacity(0.35))
+                                .frame(width: 1.5)
+                                .padding(.vertical, 6)
+                                .allowsHitTesting(false)
+                        }
+                        ForEach(normalList) { item in
+                            taskCard(item)
+                                .frame(width: cardWidth)
+                        }
+                    }
+                    .padding(10)
+                }
+            } else {
+                let approvalList = list.filter { !$0.approvals.isEmpty }
+                let pinnedList = list.filter { $0.approvals.isEmpty && model.isPinned($0) }
+                let normalList = list.filter { $0.approvals.isEmpty && !model.isPinned($0) }
+                let cols = gridColumns(for: geo.size.width)
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !approvalList.isEmpty {
+                            HStack(spacing: 5) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: scaled(9.5), weight: .bold))
+                                    .foregroundColor(Color(red: 1.00, green: 0.78, blue: 0.20))
+                                Text("待审批 · \(approvalList.count)")
+                                    .font(.system(size: scaled(10.5), weight: .bold))
+                                    .foregroundColor(Color(red: 1.00, green: 0.78, blue: 0.20))
+                                Rectangle()
+                                    .fill(Color(red: 1.00, green: 0.78, blue: 0.20).opacity(0.32))
+                                    .frame(height: 1)
+                            }
+                            .padding(.horizontal, 2)
+                            LazyVGrid(columns: cols, spacing: 8) {
+                                ForEach(approvalList) { item in
+                                    taskCard(item)
+                                }
+                            }
+                        }
+                        if !pinnedList.isEmpty {
+                            HStack(spacing: 5) {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: scaled(9.5), weight: .bold))
+                                    .foregroundColor(Color(red: 0.98, green: 0.80, blue: 0.30))
+                                Text("已置顶 · \(pinnedList.count)")
+                                    .font(.system(size: scaled(10.5), weight: .semibold))
+                                    .foregroundColor(Color(red: 0.98, green: 0.80, blue: 0.30).opacity(0.90))
+                                Rectangle()
+                                    .fill(Color(red: 0.98, green: 0.80, blue: 0.30).opacity(0.22))
+                                    .frame(height: 1)
+                            }
+                            .padding(.horizontal, 2)
+                            .padding(.top, approvalList.isEmpty ? 0 : 2)
+                            LazyVGrid(columns: cols, spacing: 8) {
+                                ForEach(pinnedList) { item in
+                                    taskCard(item)
+                                }
+                            }
+                        }
+                        if (!approvalList.isEmpty || !pinnedList.isEmpty) && !normalList.isEmpty {
+                            HStack(spacing: 6) {
+                                Text("其他会话 · \(normalList.count)")
+                                    .font(.system(size: scaled(10.5), weight: .medium))
+                                    .foregroundColor(.white.opacity(0.45))
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.12))
+                                    .frame(height: 1)
+                            }
+                            .padding(.horizontal, 2)
+                            .padding(.top, 2)
+                        }
+                        if !normalList.isEmpty {
+                            LazyVGrid(columns: cols, spacing: 8) {
+                                ForEach(normalList) { item in
+                                    taskCard(item)
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                }
             }
         }
     }
@@ -824,32 +1143,113 @@ struct ObserverRootView: View {
             }
         }()
 
+        let isPinned = model.isPinned(item)
+        let strokeColor: Color = (isPinned && item.displayedState != .waiting && item.displayedState != .failed)
+            ? Color(red: 0.98, green: 0.80, blue: 0.30).opacity(0.48)
+            : accent.opacity(borderAlpha)
+
         return HStack(spacing: 0) {
             // Left high-contrast state bar
             Rectangle()
                 .fill(accent)
                 .frame(width: scaled(4))
+                .allowsHitTesting(false)
 
-            VStack(alignment: .leading, spacing: scaled(6)) {
-                taskSummary(item, accent: accent)
-                if item.terminalApp == .iterm2, let targetId = item.terminalTargetId, !targetId.isEmpty {
-                    quickReplySection(for: item, targetId: targetId, accent: accent)
+            if isBannerMode {
+                bannerTaskCardContent(item, accent: accent)
+            } else {
+                VStack(alignment: .leading, spacing: scaled(6)) {
+                    taskSummary(item, accent: accent)
+                    if item.terminalApp == .iterm2, let targetId = item.terminalTargetId, !targetId.isEmpty {
+                        quickReplySection(for: item, targetId: targetId, accent: accent)
+                    }
+                    ForEach(item.approvals) { request in
+                        approvalDetails(request, item: item)
+                    }
                 }
-                ForEach(item.approvals) { request in
-                    approvalDetails(request, item: item)
-                }
+                .padding(scaled(10))
             }
-            .padding(scaled(10))
         }
-        .background(
+        .background {
             LinearGradient(colors: [bgTop, bgBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
-        )
+            if isPinned {
+                // Subtle warm elevated surface for pinned cards, keeping status hues legible.
+                Color(red: 0.98, green: 0.80, blue: 0.30)
+                    .opacity(item.displayedState == .done ? 0.085 : 0.045)
+                    .allowsHitTesting(false)
+            }
+            // Keep the jump target behind the content, never around the reply or approval controls.
+            if terminalDestination(for: item) != nil {
+                Button {
+                    if pinMenuTaskID != item.id { jumpToTerminal(item) }
+                } label: {
+                    Color.clear
+                }
+                .buttonStyle(PanelPressStyle(cornerRadius: 10))
+                .disabled(jumpingTaskID != nil)
+                .accessibilityLabel("跳转到 \(item.tabLabel)：\(item.title)")
+                .help("点击跳转到对应标签页")
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(accent.opacity(borderAlpha), lineWidth: item.displayedState == .waiting ? 1.5 : 1)
+                .strokeBorder(strokeColor, lineWidth: item.displayedState == .waiting ? 1.5 : (isPinned ? 1.2 : 1))
                 .allowsHitTesting(false)
         )
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+            if SessionPinning.key(for: item) != nil { pinMenuTaskID = item.id }
+        })
+        .contextMenu {
+            if SessionPinning.key(for: item) != nil {
+                Button(model.isPinned(item) ? "取消置顶" : "置顶会话") { togglePin(item) }
+            }
+        }
+        .popover(
+            isPresented: Binding(
+                get: { pinMenuTaskID == item.id },
+                set: { if !$0 { pinMenuTaskID = nil } }
+            ),
+            arrowEdge: .bottom
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(item.tabLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Button(model.isPinned(item) ? "取消置顶" : "置顶会话") {
+                    togglePin(item)
+                    pinMenuTaskID = nil
+                }
+                .frame(minWidth: 120, minHeight: 28)
+            }
+            .padding(12)
+        }
+    }
+
+    private func togglePin(_ item: AgentTaskItem) {
+        guard let result = model.togglePin(item) else { return }
+        if result.saved {
+            showNotice(result.pinned ? "已置顶会话，结束后仍会保留" : "已取消置顶")
+        } else {
+            showNotice("置顶状态保存失败，请检查磁盘权限后重试", autoDismiss: false)
+        }
+    }
+
+    private func pinToggleButton(for item: AgentTaskItem) -> some View {
+        Button { togglePin(item) } label: {
+            Image(systemName: model.isPinned(item) ? "pin.fill" : "pin")
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundColor(model.isPinned(item) ? Color(red: 0.98, green: 0.80, blue: 0.30) : .white.opacity(0.48))
+                .frame(width: 22, height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(model.isPinned(item) ? Color.yellow.opacity(0.14) : Color.white.opacity(0.06))
+                )
+        }
+        .buttonStyle(PanelPressStyle(cornerRadius: 5))
+        .disabled(SessionPinning.key(for: item) == nil)
+        .help(model.isPinned(item) ? "取消置顶（也可长按或右键卡片）" : "置顶会话（也可长按或右键卡片）")
+        .accessibilityLabel(model.isPinned(item) ? "取消置顶" : "置顶会话")
     }
 
     private func terminalDestination(for item: AgentTaskItem) -> (app: TerminalApp, id: String)? {
@@ -859,16 +1259,8 @@ struct ObserverRootView: View {
 
     @ViewBuilder
     private func taskSummary(_ item: AgentTaskItem, accent: Color) -> some View {
-        if terminalDestination(for: item) != nil {
-            Button { jumpToTerminal(item) } label: {
-                taskSummaryContent(item, accent: accent, canJump: true)
-            }
-            .buttonStyle(PanelPressStyle())
-            .disabled(jumpingTaskID != nil)
-            .help("点击跳转到对应标签页")
-        } else {
-            taskSummaryContent(item, accent: accent, canJump: false)
-        }
+        let canJump = terminalDestination(for: item) != nil
+        taskSummaryContent(item, accent: accent, canJump: canJump)
         if jumpingTaskID == item.id {
             Label("正在切换终端…", systemImage: "arrow.up.right.square")
                 .font(.system(size: scaled(10)))
@@ -888,17 +1280,21 @@ struct ObserverRootView: View {
                         .shadow(color: accent.opacity(0.9), radius: 3)
                         // 外框和下面一行的通道图标同宽（16，随显示大小放大），标题与通道名左对齐
                         .frame(width: scaled(16))
+                        .allowsHitTesting(false)
                     Text(item.tabLabel)
                         .font(.system(size: scaled(11.5), weight: .bold))
                         .foregroundColor(.white.opacity(0.96))
                         .lineLimit(1)
+                        .allowsHitTesting(false)
                     Spacer()
+                    pinToggleButton(for: item)
                     Text(item.displayedState.rawValue)
                         .font(.system(size: scaled(9.5), weight: .bold))
                         .foregroundColor(item.displayedState == .done ? .white : .black)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(accent.opacity(item.displayedState == .done ? 0.32 : 0.85)))
+                        .allowsHitTesting(false)
                 }
 
                 // Terminal badge + channel icon + model + reasoning effort
@@ -934,11 +1330,13 @@ struct ObserverRootView: View {
                     }
                     Spacer(minLength: 0)
                 }
+                .allowsHitTesting(false)
 
                 Text(item.title)
                     .font(.system(size: scaled(11)))
                     .foregroundColor(.white.opacity(0.86))
                     .lineLimit(2)
+                    .allowsHitTesting(false)
 
                 HStack {
                     Text(item.detail)
@@ -955,6 +1353,7 @@ struct ObserverRootView: View {
                             .accessibilityHidden(true)
                     }
                 }
+                .allowsHitTesting(!canJump)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1135,7 +1534,9 @@ struct ObserverRootView: View {
         loadingReplies = true
         DataCollector.loadRecentAgentReplies(agentKind: item.agentKind, sessionId: sid, limit: 3) { replies in
             Task { @MainActor in
-                guard replyingTaskID == taskID else { return }
+                guard replyingTaskID == taskID, model.snapshot.tasks.contains(where: {
+                    $0.id == taskID && $0.sessionId == sid && $0.terminalTargetId != nil
+                }) else { return }
                 recentReplies = replies
                 loadingReplies = false
             }
@@ -1156,7 +1557,7 @@ struct ObserverRootView: View {
         guard sendingTaskID == nil, !trimmed.isEmpty else { return }
         sendingTaskID = item.id
         if sendNotice?.taskID == item.id { sendNotice = nil }
-        DataCollector.sendToITermSession(uniqueId: targetId, text: trimmed) { result in
+        DataCollector.sendToITermSession(uniqueId: targetId, taskID: item.id, text: trimmed) { result in
             Task { @MainActor in
                 sendingTaskID = nil
                 let token = UUID()
@@ -1234,20 +1635,361 @@ struct ObserverRootView: View {
             showNotice("PID \(pid)：后台进程已退出。")
             model.refresh()
         case .failed:
-            showNotice("PID \(pid)：未能发送停止信号，请在终端检查进程。")
+            showNotice("PID \(pid)：未能发送停止信号，请在终端检查进程。", autoDismiss: false)
         case .sent:
             stoppingTasks.insert(item.id)
-            let noticeID = showNotice("PID \(pid)：已发送停止信号，正在确认是否退出…")
+            let noticeID = showNotice("PID \(pid)：已发送停止信号，正在确认是否退出…", autoDismiss: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 stoppingTasks.remove(item.id)
                 let exited = DataCollector.hasProcessExited(pid: pid)
                 if actionNotice?.id == noticeID {
                     showNotice(exited ? "PID \(pid)：后台进程已退出。"
-                                     : "PID \(pid)：已发送停止信号，暂未确认退出。")
+                                     : "PID \(pid)：已发送停止信号，暂未确认退出。",
+                               autoDismiss: exited)
                 }
                 model.refresh()
             }
         }
+    }
+
+    @ViewBuilder
+    private func bannerTaskCardContent(_ item: AgentTaskItem, accent: Color) -> some View {
+        let targetId = (item.terminalApp == .iterm2 && !(item.terminalTargetId ?? "").isEmpty) ? item.terminalTargetId : nil
+        let canJump = terminalDestination(for: item) != nil
+        let isReplying = replyingTaskID == item.id
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 8, height: 8)
+                        .shadow(color: accent.opacity(0.9), radius: 3)
+                    Text(item.tabLabel)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.96))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
+
+                if targetId != nil {
+                    Button {
+                        if isReplying {
+                            closeQuickReply()
+                        } else {
+                            openQuickReply(for: item)
+                        }
+                    } label: {
+                        Image(systemName: isReplying ? "bubble.left.fill" : "bubble.left")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(isReplying ? .black : .white.opacity(0.86))
+                            .frame(width: 22, height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(isReplying ? accent.opacity(0.90) : Color.white.opacity(0.10))
+                            )
+                    }
+                    .buttonStyle(PanelPressStyle(cornerRadius: 5))
+                    .disabled(sendingTaskID != nil)
+                    .help(isReplying ? "收起快捷回复" : "直接向该 iTerm2 会话发送消息")
+                    .accessibilityLabel(isReplying ? "收起快捷回复" : "快捷回复")
+                }
+
+                pinToggleButton(for: item)
+
+                Text(item.displayedState.rawValue)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(item.displayedState == .done ? .white : .black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(accent.opacity(item.displayedState == .done ? 0.32 : 0.85)))
+                    .allowsHitTesting(false)
+            }
+
+            HStack(spacing: 6) {
+                if let term = item.terminalApp, model.showTerminalFilter {
+                    if let icon = Self.termIcons[term] {
+                        termMark(icon, size: 14)
+                    }
+                }
+                ChannelBadgeIcon(channel: item.channel, size: 14)
+                Text(item.channel.rawValue)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.88))
+                Text(item.modelName)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(.cyan.opacity(0.95))
+                    .lineLimit(1)
+                if !item.reasoningEffort.isEmpty {
+                    Text(item.reasoningEffort)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(red: 0.98, green: 0.84, blue: 0.42))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.28)))
+                }
+                Spacer(minLength: 4)
+                if let pid = item.orphanPid, !canJump {
+                    stopButton(for: item, pid: pid)
+                } else if canJump {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.45))
+                        .accessibilityHidden(true)
+                }
+            }
+            .allowsHitTesting(!canJump)
+
+            if let firstApproval = item.approvals.first {
+                Button {
+                    selectedApprovalID = firstApproval.id
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("待审批 \(item.approvals.count) 项 · \(firstApproval.tool)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("查看")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundColor(.yellow)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.yellow.opacity(0.14)))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(Color.yellow.opacity(0.42), lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    )
+                }
+                .buttonStyle(PanelPressStyle(cornerRadius: 5))
+                .help("在横幅审批条中定位此任务的待审批请求")
+            } else {
+                Text(item.title)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.86))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .allowsHitTesting(false)
+            }
+
+            if let targetId, isReplying {
+                quickReplySection(for: item, targetId: targetId, accent: accent)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private var bannerQuotaPills: some View {
+        HStack(spacing: 10) {
+            ForEach(model.snapshot.quotas) { q in
+                let isSelected = model.selectedChannel == q.channel
+                let count = model.taskCount(for: q.channel)
+                Button(action: { model.toggleChannelFilter(q.channel) }) {
+                    HStack(spacing: 6) {
+                        ChannelBadgeIcon(channel: q.channel, size: 16)
+                        Text(q.channel.rawValue)
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(isSelected ? .white : .white.opacity(0.78))
+                        if !q.statusText.isEmpty {
+                            Text(q.statusText)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.95))
+                                .lineLimit(1)
+                        }
+                        Text("\(count)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundColor(isSelected ? .black : .white.opacity(0.82))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(isSelected ? Color.cyan : Color.white.opacity(0.14)))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? Color.cyan.opacity(0.22) : Color.white.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isSelected ? Color.cyan.opacity(0.85) : Color.white.opacity(0.12), lineWidth: 0.9)
+                    )
+                    .opacity(model.selectedChannel == nil || isSelected ? 1.0 : 0.75)
+                }
+                .buttonStyle(PanelPressStyle(cornerRadius: 7))
+                .help(q.detailText.isEmpty
+                      ? "\(q.channel.rawValue)（\(count) 个任务，点击\(isSelected ? "显示全部" : "仅看此通道任务")）"
+                      : "\(q.channel.rawValue)（\(count) 个任务）：\(q.detailText)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bannerApprovalBar: some View {
+        let entries = model.pendingApprovals
+        if !entries.isEmpty {
+            let currentIndex = selectedApprovalID.flatMap { id in entries.firstIndex(where: { $0.request.id == id }) } ?? 0
+            let current = entries[currentIndex]
+            let request = current.request
+            let item = current.task
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Label("申请执行：\(request.tool)", systemImage: "lock.shield.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.yellow)
+                            .lineLimit(1)
+                        Text(item.tabLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .lineLimit(1)
+                        Text(verbatim: request.cwd)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.62))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if entries.count > 1 {
+                            HStack(spacing: 4) {
+                                Button {
+                                    let prev = (currentIndex - 1 + entries.count) % entries.count
+                                    selectedApprovalID = entries[prev].request.id
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .frame(width: 20, height: 20)
+                                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(PanelPressStyle(cornerRadius: 5))
+                                .accessibilityLabel("上一条待审批")
+
+                                Text("\(currentIndex + 1)/\(entries.count)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.yellow.opacity(0.95))
+
+                                Button {
+                                    let next = (currentIndex + 1) % entries.count
+                                    selectedApprovalID = entries[next].request.id
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                        .frame(width: 20, height: 20)
+                                        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(PanelPressStyle(cornerRadius: 5))
+                                .accessibilityLabel("下一条待审批")
+                            }
+                        }
+                    }
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(verbatim: request.details)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.92))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 68)
+                    .background(Color.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    if let summary = request.allowSimilarSummary, !summary.isEmpty {
+                        Text(verbatim: "同类规则：\(summary)")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.70))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    HStack(spacing: 6) {
+                        if !request.terminalOnly {
+                            bannerApprovalButton("仅允许本次", role: .primary) {
+                                respond(.allow, to: request, item: item)
+                            }
+                        }
+                        if request.canAllowSimilar {
+                            bannerApprovalButton(
+                                request.session.client == .pi ? "本任务允许同类" : "同类全部允许",
+                                role: .secondary
+                            ) {
+                                respond(.allowSimilar, to: request, item: item)
+                            }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        bannerApprovalButton("拒绝", role: .destructive) {
+                            respond(.deny, to: request, item: item)
+                        }
+                        if terminalDestination(for: item) != nil {
+                            bannerApprovalButton("去终端处理", role: .secondary) {
+                                respond(.terminal, to: request, item: item)
+                            }
+                            .disabled(jumpingTaskID != nil)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                LinearGradient(
+                    colors: [Color(red: 0.28, green: 0.20, blue: 0.05), Color(red: 0.18, green: 0.13, blue: 0.04)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+        }
+    }
+
+    private enum BannerButtonRole {
+        case primary, secondary, destructive
+    }
+
+    private func bannerApprovalButton(_ title: String, role: BannerButtonRole, action: @escaping () -> Void) -> some View {
+        let bg: Color
+        let fg: Color
+        let border: Color
+        switch role {
+        case .primary:
+            bg = Color(red: 0.18, green: 0.72, blue: 0.42)
+            fg = .black
+            border = Color(red: 0.34, green: 0.90, blue: 0.56).opacity(0.9)
+        case .secondary:
+            bg = Color.white.opacity(0.12)
+            fg = .white.opacity(0.94)
+            border = Color.white.opacity(0.22)
+        case .destructive:
+            bg = Color(red: 0.72, green: 0.20, blue: 0.20).opacity(0.85)
+            fg = .white
+            border = Color(red: 0.96, green: 0.42, blue: 0.42).opacity(0.75)
+        }
+        return Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(fg)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 26)
+                .background(bg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(border, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+        }
+        .buttonStyle(PanelPressStyle(cornerRadius: 6))
     }
 
     private func approvalDetails(_ request: PendingApproval, item: AgentTaskItem) -> some View {
@@ -1321,11 +2063,21 @@ struct ObserverRootView: View {
         if choice == .terminal {
             guard jumpingTaskID == nil, terminalDestination(for: item) != nil else { return }
         }
-        guard let index = model.snapshot.tasks.firstIndex(where: {
+        guard model.snapshot.tasks.contains(where: {
             $0.id == item.id && $0.approvalSession == request.session && $0.approvals.contains(request)
         }) else { return }
+        Task { @MainActor in
+            let sent = await Task.detached(priority: .userInitiated) {
+                PermissionBridge.live.submit(choice, for: request)
+            }.value
+            finishApproval(sent, choice: choice, request: request, item: item)
+        }
+    }
 
-        let sent = PermissionBridge.live.submit(choice, for: request)
+    private func finishApproval(_ sent: Bool, choice: ApprovalChoice, request: PendingApproval, item: AgentTaskItem) {
+        guard let index = model.snapshot.tasks.firstIndex(where: {
+            $0.id == item.id && $0.approvalSession == request.session
+        }) else { model.refresh(); return }
         if sent {
             switch choice {
             case .allow: showNotice("已发送「仅允许本次」的决定。")
@@ -1334,7 +2086,9 @@ struct ObserverRootView: View {
             case .terminal: showNotice("已交回终端，请在终端完成授权。")
             }
         } else {
-            showNotice("未能处理这条授权请求，请在终端确认请求状态。")
+            showNotice("审批已变化或无法核实会话，未提交。", autoDismiss: false)
+            model.refresh()
+            return
         }
 
         // Remove the handled request immediately, even if a periodic refresh is in flight.
@@ -1400,3 +2154,130 @@ struct ObserverRootView: View {
         }
     }
 }
+
+private struct SessionHistoryBrowser: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [DataCollector.HistoryEntry] = []
+    @State private var selected: DataCollector.HistoryEntry?
+    @State private var query = ""
+    @State private var client = ""
+    @State private var days = 0
+    @State private var loading = false
+    @State private var page: DataCollector.SessionHistoryPage?
+    @State private var request = UUID()
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                if selected != nil {
+                    Button("返回") { selected = nil; request = UUID(); page = nil; loading = false }
+                }
+                Text(selected?.title ?? "全部历史会话").font(.headline).lineLimit(1)
+                Spacer()
+                if loading { ProgressView().controlSize(.small) }
+                Button("刷新") { reload() }.disabled(loading)
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let selected {
+                Text("\(selected.kind) · \(selected.project) · 仅查看历史")
+                    .foregroundStyle(.secondary).lineLimit(1)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        if page?.hasMore == true {
+                            Button("加载更早消息") { reload(earlier: true) }.disabled(loading)
+                        }
+                        if let messages = page?.messages {
+                            if messages.isEmpty { Text("暂无可读消息").foregroundStyle(.secondary) }
+                            ForEach(messages.indices, id: \.self) { i in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(messages[i].role == "user" ? "我" : selected.kind)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Text(verbatim: messages[i].text).textSelection(.enabled)
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                Divider()
+                            }
+                        }
+                        Color.clear.frame(height: 1).id("end")
+                    }.onChange(of: page == nil) { wasEmpty, empty in
+                        if wasEmpty && !empty { reader.scrollTo("end", anchor: .bottom) }
+                    }
+                }
+            } else {
+                filters
+                results
+            }
+        }
+        .padding(16).frame(width: 580, height: 480)
+        .onAppear { reload() }
+    }
+
+    private var filters: some View {
+        HStack {
+            TextField("搜索项目、标题或会话 ID", text: $query)
+            Picker("客户端", selection: $client) {
+                Text("全部客户端").tag("")
+                Text("Codex").tag("codex")
+                Text("Claude").tag("claude")
+                Text("Pi").tag("pi")
+                Text("OpenCode").tag("opencode")
+            }.labelsHidden().fixedSize()
+            Picker("更新时间", selection: $days) {
+                Text("全部时间").tag(0)
+                Text("近 24 小时").tag(1)
+                Text("近 7 天").tag(7)
+                Text("近 30 天").tag(30)
+                Text("近 90 天").tag(90)
+            }.labelsHidden().fixedSize()
+        }
+    }
+
+    private var results: some View {
+        let since = days == 0 ? Int64(0) : Int64((Date().timeIntervalSince1970 - Double(days * 86400)) * 1000)
+        let items = entries.filter { $0.matches(kind: client, query: query.trimmingCharacters(in: .whitespaces), since: since) }
+        return List(items) { item in
+            Button {
+                selected = item
+                reload(item: item)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: item.title).lineLimit(1)
+                    HStack {
+                        Text("\(item.kind) · \(item.project) · \(item.sessionId.prefix(8))").lineLimit(1)
+                        if item.archived { Text("已归档") }
+                        Spacer()
+                        Text(Date(timeIntervalSince1970: Double(item.updated) / 1000), style: .date)
+                        Text(Date(timeIntervalSince1970: Double(item.updated) / 1000), style: .time)
+                    }.font(.caption).foregroundStyle(.secondary)
+                }.padding(.vertical, 4).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }.overlay {
+            if items.isEmpty && !loading { Text("暂无匹配会话，请刷新或调整筛选条件").foregroundStyle(.secondary) }
+        }
+    }
+
+    private func reload(item: DataCollector.HistoryEntry? = nil, earlier: Bool = false) {
+        let token = UUID()
+        request = token
+        loading = true
+        if let item = item ?? selected {
+            let before = earlier ? (page?.nextBefore ?? 0) : 0
+            DataCollector.loadSessionHistory(agentKind: item.kind, sessionId: item.sessionId, before: before) { result in
+                Task { @MainActor in
+                    guard request == token, selected?.id == item.id else { return }
+                    let previous = earlier ? (page?.messages ?? []) : []
+                    page = .init(messages: result.messages + previous, nextBefore: result.nextBefore, hasMore: result.hasMore)
+                    loading = false
+                }
+            }
+        } else {
+            DataCollector.loadHistoryIndex { result in
+                Task { @MainActor in
+                    guard request == token else { return }
+                    entries = result
+                    loading = false
+                }
+            }
+        }
+    }
+}
+
