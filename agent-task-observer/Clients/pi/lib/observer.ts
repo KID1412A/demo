@@ -80,12 +80,16 @@ export function observer(pi: ExtensionAPI) {
     refresh(ctx);
     const heartbeat = setInterval(() => { if (active === ctx) publish(ctx, true); }, 15000);
     heartbeat.unref();
-    return () => {
+    return (options?: { keepStateFile?: boolean }) => {
       clearInterval(heartbeat);
       if (active !== ctx) return;
       active = undefined;
       terminal.setProgramStatus = original;
-      try { rmSync(file, { force: true }); } catch {}
+      // A reload keeps the state file so the panel never loses the session id
+      // while the replacement instance is starting up.
+      if (!options?.keepStateFile) {
+        try { rmSync(file, { force: true }); } catch {}
+      }
       last = '';
       issue = '';
       state = 'idle';
