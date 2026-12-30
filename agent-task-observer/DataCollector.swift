@@ -1418,7 +1418,7 @@ enum DataCollector {
         historyQueue.async { completion(historyIndex(home: FileManager.default.homeDirectoryForCurrentUser)) }
     }
 
-    static func historyIndex(home: URL) -> [HistoryEntry] {
+    static func historyIndex(home: URL, onFile: ((String, URL) -> Void)? = nil) -> [HistoryEntry] {
         var entries: [HistoryEntry] = []
         func append(_ kind: String, _ sid: String, _ cwd: String, _ label: String, _ updated: Int64, _ archived: Bool = false) {
             guard validHistoryKey(kind, sid) else { return }
@@ -1460,6 +1460,7 @@ enum DataCollector {
                     guard let info = try? file.resourceValues(forKeys: keys), info.isRegularFile == true,
                           info.isSymbolicLink == false, let modified = info.contentModificationDate,
                           let header = historyHeader(file, kind: kind) else { continue }
+                    onFile?(kind + ":" + header.id, file)
                     append(kind, header.id, header.cwd.isEmpty ? dir.lastPathComponent : header.cwd,
                            header.title, Int64(modified.timeIntervalSince1970 * 1000))
                 }
@@ -1662,7 +1663,8 @@ enum DataCollector {
         return SessionHistoryPage(messages: messages.reversed(), nextBefore: offset + messages.count, hasMore: more)
     }
 
-    static func extractJSONLSessionHistory(from path: String, kind: String, before: Int = 0, limit: Int = 12) -> SessionHistoryPage {
+    static func extractJSONLSessionHistory(from path: String, kind: String, before: Int = 0, limit: Int = 12,
+                                            review: ((String, SessionHistoryMessage) -> Void)? = nil) -> SessionHistoryPage {
         let safeBefore = max(0, before)
         let safeLimit = min(max(1, limit), 40)
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else {
@@ -1677,6 +1679,7 @@ enum DataCollector {
         var seenClaudeAssistantIDs = Set<String>()
 
         for line in lines.reversed() {
+            if review != nil && Task.isCancelled { break }
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
             var parsed: SessionHistoryMessage?
 
@@ -1764,6 +1767,10 @@ enum DataCollector {
             }
 
             guard let msg = parsed else { continue }
+            if let review {
+                review(obj["timestamp"] as? String ?? "", msg)
+                continue
+            }
             if newestFirst.last == msg { continue }
             newestFirst.append(msg)
             if newestFirst.count >= needed { break }
@@ -2286,6 +2293,127 @@ enum DataCollector {
             }
             return result
         }
+    }
+
+    struct PiChange {
+        let pid: pid_t
+        let runtime: AgentRuntime?
+
+        // A new process, session, epoch or terminal needs a full scan to verify terminal ownership.
+        func apply(to tasks: inout [AgentTaskItem]) -> Bool {
+            guard let runtime, runtime.version == 2,
+                  !runtime.sessionID.isEmpty,
+                  let epoch = runtime.epoch, validID(epoch),
+                  let terminalID = runtime.terminalID, !terminalID.isEmpty,
+                  let index = tasks.firstIndex(where: {
+                      $0.agentKind == "pi"
+                          && $0.approvalSession == .pi(runtime.sessionID, pid: pid)
+                          && $0.terminalTargetId == terminalID
+                          && $0.id.hasSuffix(":\(epoch)")
+                  }) else { return false }
+            let name = runtime.title ?? ""
+            let summary = runtime.summary ?? ""
+            let current = tasks[index]
+            let topic = !name.isEmpty ? name : (!summary.isEmpty ? summary : current.title)
+            let rawDetail = !name.isEmpty && !summary.isEmpty ? summary : (runtime.cwd ?? current.detail)
+            let detail = rawDetail.isEmpty ? "Pi · \(runtime.taskState.rawValue)" : rawDetail
+            tasks[index] = AgentTaskItem(
+                id: current.id,
+                sessionId: current.sessionId,
+                channel: runtime.piChannel,
+                modelName: runtime.model ?? current.modelName,
+                reasoningEffort: runtime.effort ?? current.reasoningEffort,
+                tabLabel: current.tabLabel,
+                title: topic,
+                detail: detail,
+                state: runtime.taskState,
+                openCode: current.openCode,
+                terminalApp: current.terminalApp,
+                terminalTargetId: current.terminalTargetId,
+                orphanPid: current.orphanPid,
+                approvalSession: current.approvalSession,
+                agentKind: current.agentKind,
+                approvals: current.approvals
+            )
+            return true
+        }
+    }
+
+    // Observe Pi's atomic pi-<pid>.json updates independently so OpenCodeWatcher semantics stay intact.
+    final class PiWatcher {
+        private let source: DispatchSourceFileSystemObject
+        private var previous: [pid_t: AgentRuntime]
+        var isCancelled: Bool { source.isCancelled }
+
+        init?(home: URL, onChange: @escaping @Sendable (PiChange) -> Void) {
+            let folder = AgentRuntime.directory(home: home)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            let fd = open(folder.path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .revoke],
+                                                               queue: DispatchQueue(label: "observer.pi", qos: .userInitiated))
+            previous = Self.read(home: home) ?? [:]
+            let update = { [weak self] in
+                guard let self, let next = Self.read(home: home) else { return }
+                for pid in Set(self.previous.keys).union(next.keys) where self.previous[pid] != next[pid] {
+                    onChange(PiChange(pid: pid, runtime: next[pid]))
+                }
+                self.previous = next
+            }
+            source.setRegistrationHandler(handler: update)
+            source.setEventHandler { [weak self] in
+                guard let self else { return }
+                if !self.source.data.isDisjoint(with: [.delete, .rename, .revoke]) { self.source.cancel() }
+                update()
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+        }
+
+        deinit { source.cancel() }
+
+        private static func read(home: URL) -> [pid_t: AgentRuntime]? {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: AgentRuntime.directory(home: home).path) else { return nil }
+            var result: [pid_t: AgentRuntime] = [:]
+            for name in names where name.hasPrefix("pi-") && name.hasSuffix(".json") {
+                guard let pid = pid_t(name.dropFirst(3).dropLast(5)), pid > 0 else { continue }
+                result[pid] = AgentRuntime.read(pid: pid, home: home, pi: true)
+            }
+            return result
+        }
+    }
+
+    // Fast-path binding verification for already-matched Pi sessions: checks process
+    // start time and live pi-<pid>.json identity (sessionID, epoch, terminalID) without
+    // spawning iTerm2/AppleScript full scans. Fails closed on any mismatch.
+    static func verifyLivePiBinding(
+        expectedIDs: Set<String>,
+        session: ApprovalSession,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        guard session.client == .pi else { return false }
+        for identity in expectedIDs {
+            let parts = identity.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 6,
+                  parts[0].hasPrefix("iterm-"),
+                  parts[1] == "pi",
+                  let pid = pid_t(parts[2]), pid > 1,
+                  let start = UInt64(parts[3]), start > 0 else { continue }
+            let targetID = String(parts[0].dropFirst("iterm-".count))
+            let sid = String(parts[4])
+            let epoch = String(parts[5])
+            guard !targetID.isEmpty, validID(sid), validID(epoch),
+                  session == .pi(sid, pid: pid) else { continue }
+            guard processStart(pid) == start,
+                  let runtime = AgentRuntime.read(pid: pid, home: home, pi: true),
+                  runtime.version == 2,
+                  runtime.sessionID == sid,
+                  runtime.epoch == epoch,
+                  runtime.terminalID == targetID else { continue }
+            return true
+        }
+        return false
     }
 
     static func currentFile(_ file: URL, pid: pid_t, maxAge: TimeInterval? = nil) -> Bool {

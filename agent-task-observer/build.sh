@@ -13,7 +13,7 @@ trap 'rm -rf -- "$ICON_ROOT"' EXIT
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 
 swiftc -O -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
-  "$DIR/DataCollector.swift" "$DIR/CodexRecovery.swift" "$DIR/PinnedSessionsStore.swift" "$DIR/PanelUI.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
+  "$DIR/DataCollector.swift" "$DIR/CodexRecovery.swift" "$DIR/PinnedSessionsStore.swift" "$DIR/PanelUI.swift" "$DIR/WorkReview.swift" "$DIR/ReviewHistory.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
