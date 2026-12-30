@@ -224,8 +224,14 @@ final class PermissionBridge: @unchecked Sendable {
             return false
         }
         if let expected = lock.withLock({ pending[request.id]?.original }) {
-            let actual = Self.routes(DataCollector.collect(detailed: false).tasks)
-            guard let active = actual[request.session], !active.isDisjoint(with: expected) else {
+            let stillValid: Bool
+            if request.session.client == .pi {
+                stillValid = DataCollector.verifyLivePiBinding(expectedIDs: expected, session: request.session)
+            } else {
+                let actual = Self.routes(DataCollector.collect(detailed: false).tasks)
+                stillValid = actual[request.session].map { !$0.isDisjoint(with: expected) } ?? false
+            }
+            guard stillValid else {
                 Self.diagnose("panel_binding_changed", requestID: request.id)
                 return false
             }
@@ -441,7 +447,14 @@ final class PermissionBridge: @unchecked Sendable {
             request.details = details
         }
         // A new terminal may send its first request between polls. Wait only on this connection's worker.
-        if lock.withLock({ !sessions.contains(request.session) || instances[request.session] != nil }), let refreshSessions {
+        // For an already-bound Pi session whose live process & runtime file still match, skip the full iTerm scan.
+        let (knownSession, expectedInstances) = lock.withLock {
+            (sessions.contains(request.session), instances[request.session])
+        }
+        let fastVerifiedPi = knownSession && request.session.client == .pi && expectedInstances.map {
+            DataCollector.verifyLivePiBinding(expectedIDs: $0, session: request.session)
+        } == true
+        if !fastVerifiedPi, lock.withLock({ !sessions.contains(request.session) || instances[request.session] != nil }), let refreshSessions {
             let refreshed = DispatchSemaphore(value: 0)
             refreshSessions { refreshed.signal() }
             guard refreshed.wait(timeout: .now() + 3) == .success else {

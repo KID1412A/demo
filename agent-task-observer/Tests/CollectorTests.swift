@@ -21,6 +21,8 @@ struct CollectorTests {
         try codexPagedHistory(dir.appendingPathComponent("paged"))
         try openCode(dir)
         try openCodeChanges(dir.appendingPathComponent("events"))
+        try piChanges(dir.appendingPathComponent("pi-events"))
+        try piLiveBinding(dir.appendingPathComponent("pi-binding"))
         try piRuntime(dir)
         try foregroundBindings(dir)
         piForegroundHelpers()
@@ -281,6 +283,74 @@ struct CollectorTests {
         }
         try FileManager.default.removeItem(at: file)
         precondition(event.wait(timeout: .now() + 2) == .success)
+    }
+
+    static func piChanges(_ home: URL) throws {
+        let folder = DataCollector.AgentRuntime.directory(home: home)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("pi-\(getpid()).json")
+        let event = DispatchSemaphore(value: 0)
+        final class ChangeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var value: DataCollector.PiChange?
+            func set(_ v: DataCollector.PiChange) { lock.withLock { value = v } }
+            func get() -> DataCollector.PiChange? { lock.withLock { value } }
+        }
+        let lastChange = ChangeBox()
+        let watcher = DataCollector.PiWatcher(home: home) { change in
+            precondition(change.pid == getpid())
+            lastChange.set(change)
+            event.signal()
+        }
+        guard let watcher else { fatalError("Cannot monitor temporary Pi cache") }
+        defer { withExtendedLifetime(watcher) {} }
+
+        let session = ApprovalSession.pi("pi-sess-1", pid: getpid())
+        let task = AgentTaskItem(
+            id: "iterm-tab-1:pi:\(getpid()):12345:pi-sess-1:epoch-1",
+            sessionId: "pi-sess-1", channel: .catpaw, modelName: "m1", reasoningEffort: "medium",
+            tabLabel: "Pi · Tab 1", title: "old-title", detail: "/tmp", state: .done,
+            terminalApp: .iterm2, terminalTargetId: "tab-1", orphanPid: nil,
+            approvalSession: session, agentKind: "pi"
+        )
+        let payload = #"{"sessionID":"pi-sess-1","version":2,"epoch":"epoch-1","terminalID":"tab-1","state":"waiting","provider":"catpaw","model":"m2","effort":"high","title":"","summary":"等待确认中","cwd":"/tmp"}"#
+        try Data(payload.utf8).write(to: file, options: .atomic)
+        precondition(event.wait(timeout: .now() + 2) == .success)
+        var tasks = [task]
+        precondition(lastChange.get()?.apply(to: &tasks) == true)
+        precondition(tasks[0].state == .waiting && tasks[0].title == "等待确认中" && tasks[0].modelName == "m2" && tasks[0].reasoningEffort == "high")
+
+        // Mismatched epoch must not apply in-place; it triggers a full rescan.
+        let rotated = #"{"sessionID":"pi-sess-1","version":2,"epoch":"epoch-2","terminalID":"tab-1","state":"running","provider":"catpaw"}"#
+        try Data(rotated.utf8).write(to: file, options: .atomic)
+        precondition(event.wait(timeout: .now() + 2) == .success)
+        precondition(lastChange.get()?.apply(to: &tasks) == false)
+
+        try FileManager.default.removeItem(at: file)
+        precondition(event.wait(timeout: .now() + 2) == .success)
+        precondition(lastChange.get()?.runtime == nil && lastChange.get()?.apply(to: &tasks) == false)
+    }
+
+    static func piLiveBinding(_ home: URL) throws {
+        let folder = DataCollector.AgentRuntime.directory(home: home)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let pid = getpid()
+        guard let start = DataCollector.processStart(pid) else { fatalError("Cannot read own process start") }
+        let file = folder.appendingPathComponent("pi-\(pid).json")
+        let session = ApprovalSession.pi("pi-sess-live", pid: pid)
+        let validIdentity = "iterm-tab-9:pi:\(pid):\(start):pi-sess-live:ep-1"
+        let json = #"{"sessionID":"pi-sess-live","version":2,"epoch":"ep-1","terminalID":"tab-9","state":"running","provider":"catpaw"}"#
+        try Data(json.utf8).write(to: file, options: .atomic)
+
+        precondition(DataCollector.verifyLivePiBinding(expectedIDs: [validIdentity], session: session, home: home))
+        // Any change in start time, epoch, terminal, or session must fail closed.
+        precondition(!DataCollector.verifyLivePiBinding(expectedIDs: ["iterm-tab-9:pi:\(pid):\(start + 1):pi-sess-live:ep-1"], session: session, home: home))
+        precondition(!DataCollector.verifyLivePiBinding(expectedIDs: ["iterm-tab-9:pi:\(pid):\(start):pi-sess-live:ep-2"], session: session, home: home))
+        precondition(!DataCollector.verifyLivePiBinding(expectedIDs: ["iterm-tab-8:pi:\(pid):\(start):pi-sess-live:ep-1"], session: session, home: home))
+        precondition(!DataCollector.verifyLivePiBinding(expectedIDs: [validIdentity], session: .pi("other", pid: pid), home: home))
+
+        try FileManager.default.removeItem(at: file)
+        precondition(!DataCollector.verifyLivePiBinding(expectedIDs: [validIdentity], session: session, home: home))
     }
 
     static func piRuntime(_ home: URL) throws {
@@ -1040,16 +1110,13 @@ struct CollectorTests {
         // A pid-reused cache cannot confer a terminal or approval destination.
         precondition(DataCollector.nativeSession(kind: "pi", pid:getpid(), target:"tab-7", runtime:nil, claude:[]) == nil)
         let archived = store.merging([])
-        precondition(archived.count == 1 && archived[0].id.hasPrefix("pinned-"))
-        precondition(archived[0].tabLabel == "已归档 · 原 Tab 7")
-        precondition(store.merging(archived).count == 1, "Archived input must not create another card")
+        precondition(archived.isEmpty, "Ended pinned sessions must not leave an archived card")
         let persisted = try JSONDecoder().decode([PinnedSessionEntry].self, from: Data(contentsOf: pinFile))
         precondition(
             persisted.count == 1 && persisted[0].tabLabel == live.tabLabel && persisted[0].detail == live.detail,
-            "Archived cards must not overwrite live pin metadata"
+            "Ended sessions must not overwrite live pin metadata"
         )
-
-        precondition(archived[0].terminalTargetId == nil && archived[0].approvalSession == nil)
+        precondition(store.isPinned(live), "Pin entry survives while the session is not live")
         let merged = store.merging([live])
         precondition(merged.count == 1 && merged[0].id == live.id)
 
@@ -1088,17 +1155,17 @@ struct CollectorTests {
         precondition(ordered.map { $0.sessionId } == ["first", "second", "ordinary"])
         precondition(store.merging(live).count == live.count, "Repeated merge must not duplicate live tasks")
 
-        // Within pinned sessions, urgent states (waiting > failed > running > done/archived)
+        // Within pinned sessions, urgent states (waiting > failed > running > done)
         // float ahead of earlier-pinned idle sessions.
         let doneFirst = task("first", state: .done)
         let waitingSecond = task("second", kind: "pi", state: .waiting)
         let urgencyOrdered = store.merging([ordinary, doneFirst, waitingSecond])
         precondition(urgencyOrdered.map { $0.sessionId } == ["second", "first", "ordinary"],
                      "Urgent pinned task must sort ahead of idle pinned task")
-        // Live done pinned task sorts ahead of archived pinned task.
-        let mixedArchived = store.merging([task("second", kind: "pi", state: .done)])
-        precondition(mixedArchived.map { $0.sessionId } == ["second", "first"],
-                     "Live pinned task must sort ahead of archived pinned task")
+        // Pinned sessions without a live task are omitted instead of rendered as archived cards.
+        let endedAbsent = store.merging([task("second", kind: "pi", state: .done)])
+        precondition(endedAbsent.map { $0.sessionId } == ["second"],
+                     "Ended pinned sessions must not appear as archived cards")
 
         // An unpinned task with an active approval floats above pinned tasks without approvals,
         // and returns below pinned tasks once the approval is resolved.
@@ -1125,19 +1192,15 @@ struct CollectorTests {
             approvalSession: updated.approvalSession, agentKind: updated.agentKind
         )
         _ = store.merging([updated])
-        let archived = store.merging([])
-        precondition(archived.count == 2)
-        precondition(archived[0].title == "新标题" && archived[0].detail == "已结束 · 置顶保留")
-        precondition(archived.map(\.tabLabel) == ["已归档 · 原 Tab first", "已归档 · 原 Tab second"])
-        precondition(archived.allSatisfy { $0.terminalTargetId == nil })
-        precondition(archived.allSatisfy { $0.approvalSession == nil })
-        precondition(store.merging([]).count == 2, "Archived pins must not be duplicated")
+        precondition(store.merging([]).isEmpty, "Ended pinned sessions must not leave archived cards")
+        let persisted = try JSONDecoder().decode([PinnedSessionEntry].self, from: Data(contentsOf: file))
+        precondition(persisted.first?.title == "新标题", "Live metadata still updates while pinned")
 
         let reloaded = PinnedSessionsStore(fileURL: file)
         precondition(reloaded.isPinned(first) && reloaded.isPinned(second), "Pins must survive reload")
         precondition(reloaded.unpin(key: "codex:first"))
         precondition(!reloaded.isPinned(first))
-        precondition(reloaded.merging([]).map { $0.sessionId } == ["second"], "Unpin must remove archived task")
+        precondition(reloaded.merging([]).isEmpty, "Unpin removes the pin entry")
 
         // A directory cannot be replaced by the JSON file: save must fail without changing memory state.
         let badStore = PinnedSessionsStore(fileURL: dir)

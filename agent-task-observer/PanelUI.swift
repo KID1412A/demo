@@ -82,7 +82,9 @@ final class ObserverModel: ObservableObject {
 
     private var timer: Timer?
     private var openCodeWatcher: DataCollector.OpenCodeWatcher?
+    private var piWatcher: DataCollector.PiWatcher?
     private var changesDuringScan: [pid_t: DataCollector.OpenCodeChange] = [:]
+    private var piChangesDuringScan: [pid_t: DataCollector.PiChange] = [:]
     private var isRefreshing = false
     private var collectionWaiters: [@Sendable () -> Void] = []
 
@@ -224,12 +226,30 @@ final class ObserverModel: ObservableObject {
         }
     }
 
+    private func piChanged(_ change: DataCollector.PiChange) {
+        if isRefreshing { piChangesDuringScan[change.pid] = change }
+        let source = baseSnapshot ?? snapshot
+        var tasks = source.tasks
+        if change.apply(to: &tasks) {
+            let updated = DashboardSnapshot(quotas: source.quotas, tasks: tasks, updatedAt: Date())
+            baseSnapshot = updated
+            publish(updated)
+        } else if !isRefreshing {
+            refresh()
+        }
+    }
+
     func refresh(onCollected: (@Sendable () -> Void)? = nil) {
         if let onCollected { collectionWaiters.append(onCollected) }
         guard !isRefreshing else { return }
         if openCodeWatcher == nil || openCodeWatcher?.isCancelled == true {
             openCodeWatcher = DataCollector.OpenCodeWatcher(home: FileManager.default.homeDirectoryForCurrentUser) { [weak self] change in
                 DispatchQueue.main.async { [weak self] in self?.openCodeChanged(change) }
+            }
+        }
+        if piWatcher == nil || piWatcher?.isCancelled == true {
+            piWatcher = DataCollector.PiWatcher(home: FileManager.default.homeDirectoryForCurrentUser) { [weak self] change in
+                DispatchQueue.main.async { [weak self] in self?.piChanged(change) }
             }
         }
         isRefreshing = true
@@ -250,6 +270,10 @@ final class ObserverModel: ObservableObject {
                     if !change.apply(to: &tasks) { rescan = true }
                 }
                 self.changesDuringScan.removeAll()
+                for change in self.piChangesDuringScan.values {
+                    if !change.apply(to: &tasks) { rescan = true }
+                }
+                self.piChangesDuringScan.removeAll()
                 let collected = DashboardSnapshot(quotas: snap.quotas, tasks: tasks, updatedAt: snap.updatedAt)
                 self.baseSnapshot = collected
                 self.publish(collected)
@@ -391,6 +415,7 @@ struct ObserverRootView: View {
     @State private var jumpNotice: (taskID: String, sessionID: String, text: String)?
     @State private var actionNotice: (id: UUID, text: String)?
     @State private var showSessionHistory = false
+    @State private var showReview = false
     @State private var replyingTaskID: String?
     @State private var replyDraft: String = ""
     @State private var sendingTaskID: String?
@@ -399,6 +424,7 @@ struct ObserverRootView: View {
     @State private var loadingReplies: Bool = false
     @State private var hoveringSleepBtn: Bool = false
     @State private var selectedApprovalID: UUID?
+    @State private var submittingApprovals: Set<UUID> = []
     @State private var pinMenuTaskID: String?
     @FocusState private var replyFieldFocused: Bool
 
@@ -442,6 +468,7 @@ struct ObserverRootView: View {
                 closeQuickReply()
             }
         }
+        .sheet(isPresented: $showReview) { WorkReviewView() }
         .sheet(isPresented: $showSessionHistory) { SessionHistoryBrowser() }
         .contextMenu {
             if model.isDocked {
@@ -501,6 +528,7 @@ struct ObserverRootView: View {
                    ? "设置防休眠时间段（\(SleepSchedule.rangeLabel(startMinute: model.sleepStartMinute, endMinute: model.sleepEndMinute))）…"
                    : "设置防休眠时间段（当前全天）…", action: onConfigureSleepSchedule)
             Divider()
+            Button("工作回顾") { showReview = true }
             Button("全部历史会话") { showSessionHistory = true }
             Button(model.manualRefresh == .running ? "刷新中…" : "立即刷新") { model.refreshManually() }
                 .disabled(model.manualRefresh == .running)
@@ -676,6 +704,7 @@ struct ObserverRootView: View {
                     }.buttonStyle(.plain).help("全部历史会话")
                 }
                 Menu {
+                    Button("工作回顾") { showReview = true }
                     if compact {
                         Button("全部历史会话") { showSessionHistory = true }
                         if model.hasActiveFilter {
@@ -1912,12 +1941,14 @@ struct ObserverRootView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                let isSubmitting = submittingApprovals.contains(request.id)
                 VStack(alignment: .trailing, spacing: 6) {
                     HStack(spacing: 6) {
                         if !request.terminalOnly {
                             bannerApprovalButton("仅允许本次", role: .primary) {
                                 respond(.allow, to: request, item: item)
                             }
+                            .disabled(isSubmitting)
                         }
                         if request.canAllowSimilar {
                             bannerApprovalButton(
@@ -1926,20 +1957,23 @@ struct ObserverRootView: View {
                             ) {
                                 respond(.allowSimilar, to: request, item: item)
                             }
+                            .disabled(isSubmitting)
                         }
                     }
                     HStack(spacing: 6) {
                         bannerApprovalButton("拒绝", role: .destructive) {
                             respond(.deny, to: request, item: item)
                         }
+                        .disabled(isSubmitting)
                         if terminalDestination(for: item) != nil {
                             bannerApprovalButton("去终端处理", role: .secondary) {
                                 respond(.terminal, to: request, item: item)
                             }
-                            .disabled(jumpingTaskID != nil)
+                            .disabled(isSubmitting || jumpingTaskID != nil)
                         }
                     }
                 }
+                .opacity(isSubmitting ? 0.6 : 1)
                 .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 12)
@@ -2036,16 +2070,20 @@ struct ObserverRootView: View {
 
     @ViewBuilder
     private func approvalButtons(_ request: PendingApproval, item: AgentTaskItem) -> some View {
+        let isSubmitting = submittingApprovals.contains(request.id)
         if !request.terminalOnly {
             approvalButton("仅允许本次") { respond(.allow, to: request, item: item) }
+                .disabled(isSubmitting)
         }
         if request.canAllowSimilar {
             approvalButton(request.session.client == .pi ? "本任务允许同文件同操作" : "同类全部允许") { respond(.allowSimilar, to: request, item: item) }
+                .disabled(isSubmitting)
         }
         approvalButton("拒绝") { respond(.deny, to: request, item: item) }
+            .disabled(isSubmitting)
         if terminalDestination(for: item) != nil {
             approvalButton("去终端处理") { respond(.terminal, to: request, item: item) }
-                .disabled(jumpingTaskID != nil)
+                .disabled(isSubmitting || jumpingTaskID != nil)
         }
     }
 
@@ -2060,13 +2098,16 @@ struct ObserverRootView: View {
     }
 
     private func respond(_ choice: ApprovalChoice, to request: PendingApproval, item: AgentTaskItem) {
+        guard !submittingApprovals.contains(request.id) else { return }
         if choice == .terminal {
             guard jumpingTaskID == nil, terminalDestination(for: item) != nil else { return }
         }
         guard model.snapshot.tasks.contains(where: {
             $0.id == item.id && $0.approvalSession == request.session && $0.approvals.contains(request)
         }) else { return }
+        submittingApprovals.insert(request.id)
         Task { @MainActor in
+            defer { submittingApprovals.remove(request.id) }
             let sent = await Task.detached(priority: .userInitiated) {
                 PermissionBridge.live.submit(choice, for: request)
             }.value
@@ -2155,7 +2196,8 @@ struct ObserverRootView: View {
     }
 }
 
-private struct SessionHistoryBrowser: View {
+struct SessionHistoryBrowser: View {
+    var initial: DataCollector.HistoryEntry? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [DataCollector.HistoryEntry] = []
     @State private var selected: DataCollector.HistoryEntry?
@@ -2170,7 +2212,7 @@ private struct SessionHistoryBrowser: View {
         VStack(spacing: 12) {
             HStack {
                 if selected != nil {
-                    Button("返回") { selected = nil; request = UUID(); page = nil; loading = false }
+                    Button("返回") { if initial != nil { dismiss(); return }; selected = nil; request = UUID(); page = nil; loading = false }
                 }
                 Text(selected?.title ?? "全部历史会话").font(.headline).lineLimit(1)
                 Spacer()
@@ -2208,7 +2250,7 @@ private struct SessionHistoryBrowser: View {
             }
         }
         .padding(16).frame(width: 580, height: 480)
-        .onAppear { reload() }
+        .onAppear { selected = initial; reload(item: initial) }
     }
 
     private var filters: some View {

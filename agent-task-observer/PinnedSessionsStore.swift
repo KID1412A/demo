@@ -54,31 +54,6 @@ struct PinnedSessionEntry: Codable, Equatable {
         detail = task.detail
         terminalApp = task.terminalApp?.rawValue
     }
-
-    func archivedTask() -> AgentTaskItem? {
-        guard let channel = AgentChannel(rawValue: channel) else { return nil }
-        let originalTab = tabLabel.components(separatedBy: " · ").first {
-            $0.hasPrefix("Tab ") || $0.hasPrefix("原 Tab ")
-        }?.replacingOccurrences(of: "原 Tab ", with: "Tab ")
-        let archivedLabel = originalTab.map { "已归档 · 原 \($0)" }
-            ?? (tabLabel.hasPrefix("已归档 · ") ? tabLabel : "已归档 · 原 \(tabLabel)")
-        return AgentTaskItem(
-            id: "pinned-\(key)",
-            sessionId: sessionId,
-            channel: channel,
-            modelName: modelName,
-            reasoningEffort: reasoningEffort,
-            tabLabel: archivedLabel,
-            title: title,
-            detail: "已结束 · 置顶保留",
-            state: .done,
-            terminalApp: terminalApp.flatMap(TerminalApp.init(rawValue:)),
-            terminalTargetId: nil,
-            orphanPid: nil,
-            approvalSession: nil,
-            agentKind: agentKind
-        )
-    }
 }
 
 /// Shared, durable pin order for the native panel, browser and Android WebView.
@@ -162,7 +137,8 @@ final class PinnedSessionsStore: @unchecked Sendable {
         setPinned(task, !isPinned(task))
     }
 
-    /// Updates live pin metadata, retains ended pinned sessions, and performs a stable pinned-first sort.
+    /// Updates live pin metadata and performs a stable pinned-first sort.
+    /// Ended sessions keep their pin entry but are no longer rendered.
     func merging(_ tasks: [AgentTaskItem]) -> [AgentTaskItem] {
         lock.withLock {
             var liveByKey: [String: AgentTaskItem] = [:]
@@ -179,11 +155,9 @@ final class PinnedSessionsStore: @unchecked Sendable {
             if entries != before { _ = saveLocked(entries) }
 
             let pinRanks = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($0.element.key, $0.offset) })
-            var combined = tasks.filter { task in
+            let combined = tasks.filter { task in
                 !task.id.hasPrefix("pinned-") || SessionPinning.key(for: task).map({ pinRanks[$0] != nil }) == true
             }
-            let present = Set(combined.compactMap { SessionPinning.key(for: $0) })
-            combined.append(contentsOf: entries.filter { !present.contains($0.key) }.compactMap { $0.archivedTask() })
 
             let stateOrder: [TaskRunState: Int] = [.waiting: 0, .failed: 1, .running: 2, .done: 3]
             return combined.enumerated().sorted { lhs, rhs in
