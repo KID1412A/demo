@@ -4,6 +4,52 @@ import SQLite3
 
 @main
 struct CollectorTests {
+    static func sessionLaunch(_ dir: URL) throws {
+        typealias Launch = DataCollector.SessionLaunch
+        let folder = dir.appendingPathComponent("test '$(false)' 中文")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        func request(_ kind: Launch.Agent, _ prompt: String, cwd: String? = nil, confirmed: Bool = false) -> Launch {
+            Launch(agentKind: kind, cwd: cwd ?? folder.path, prompt: prompt, launchITerm: confirmed, requestID: UUID())
+        }
+        let bad = #"{"agentKind":"zsh","cwd":"~","prompt":"a","launchITerm":true,"requestID":"00000000-0000-0000-0000-000000000000"}"#
+        precondition((try? JSONDecoder().decode(Launch.self, from: Data(bad.utf8))) == nil)
+        let text = "--help; $(false) \" ' \n测试"
+        for kind in [Launch.Agent.claude, .pi, .codex, .opencode] {
+            let req = request(kind, text)
+            let stopped = req.start(running: false) { _ in fatalError("unexpected Apple event") }
+            precondition(stopped == .needsConfirmation)
+            let result = req.start(running: true) { source in
+                precondition(source.contains("create tab with default profile command"))
+                precondition(source.contains("unique ID of newTerminal"))
+                precondition(!source.contains(text) && !source.contains(folder.path))
+                precondition(source.contains("if not running then return"))
+                return "target"
+            }
+            precondition(result == .created("target"))
+            let confirmed = request(kind, text, confirmed: true).start(running: false) { source in
+                precondition(source.contains("launch") && source.contains("if true or"))
+                precondition(source.contains("create window with default profile command"))
+                return "new-window"
+            }
+            precondition(confirmed == .created("new-window"))
+            // A shell function stands in for the client; never start an actual CLI.
+            let stub = "function \(kind.rawValue) { (( $# == 1 )) && print -rn -- \"$1\"; }; "
+            let command = req.command(directory: folder.path, message: text)
+            let output = DataCollector.runCmd("/bin/zsh", ["-fc", stub + command])
+            precondition(output == (kind == .opencode ? "--prompt=" : " ") + text)
+        }
+        for req in [request(.pi, "bad\0"), request(.pi, String(repeating: "x", count: 8193)),
+                    request(.pi, "", cwd: "relative"), request(.pi, "", cwd: "/tmp\n"),
+                    request(.pi, "", cwd: dir.appendingPathComponent("missing").path),
+                    request(.opencode, "  ")] {
+            guard case .invalid = req.start(running: true, execute: { _ in fatalError() }) else { fatalError() }
+        }
+        let empty = request(.codex, "", cwd: "~")
+        precondition(empty.start(running: true) { _ in nil } == .unknown)
+        precondition(empty.start(running: true) { _ in "stopped" } == .needsConfirmation)
+        precondition(empty.command(directory: folder.path, message: "").hasSuffix(" && codex"))
+    }
+
     static func main() throws {
         if CommandLine.arguments.count == 3, ["--test-hook", "--test-oc", "--test-pi"].contains(CommandLine.arguments[1]) {
             let root = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -14,6 +60,8 @@ struct CollectorTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
+        try quotaCache(dir)
+        try sessionLaunch(dir)
         try transcript(dir)
         try database(dir)
         try historyCatalog(dir.appendingPathComponent("catalog"))
@@ -44,6 +92,66 @@ struct CollectorTests {
         commands()
         try modelSwitching(dir)
         print("Collector tests passed")
+    }
+
+    static func quotaCache(_ dir: URL) throws {
+        let now: TimeInterval = 1_800_000_000
+        let snapshot = dir.appendingPathComponent("last-snapshot.json")
+        let pi = dir.appendingPathComponent("pi-codex-quota.json")
+        func statuses(_ offset: Double = 0) -> [String] {
+            DataCollector.loadQuotas(in: dir, now: now + offset).map(\.statusText)
+        }
+        func writePi(age: Double = 0, reset: Double = 3600, used: Any = 30) throws {
+            let data: [String: Any] = ["fetched_at": now - age, "reset_at": now + reset, "used_percent": used]
+            try JSONSerialization.data(withJSONObject: data).write(to: pi, options: .atomic)
+        }
+        func writeSnapshot(age: Double = 0, eventAge: Double = 0, reset: Double = 3600) throws {
+            let local = DateFormatter()
+            local.locale = Locale(identifier: "en_US_POSIX")
+            local.dateFormat = "yyyy/M/d HH:mm"
+            let end = local.string(from: Date(timeIntervalSince1970: now + reset))
+            let utc = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: now - eventAge)).dropLast()
+            let rows = [
+                ["name": "CatPaw", "quota_status": "剩余 94.2%"],
+                ["name": "Friday", "quota_status": "剩余 98.4%"],
+                ["name": "Codex", "quota_status": "已登录 · 本周期剩余 80.0%",
+                 "quota_detail": "已用 20%，重置：\(end)；记录：\(utc) UTC"]
+            ]
+            let data: [String: Any] = ["refreshed_at": now - age, "platforms": rows]
+            try JSONSerialization.data(withJSONObject: data).write(to: snapshot, options: .atomic)
+        }
+        let expired = Array(repeating: "已过期", count: 3)
+        precondition(statuses() == expired)
+        try writePi()
+        precondition(statuses() == ["已过期", "已过期", "剩余 70.0%"])
+        try writeSnapshot(eventAge: 10800)
+        precondition(statuses(299) == ["剩余 98.4%", "剩余 94.2%", "剩余 70.0%"])
+        precondition(statuses(300) == expired) // unchanged files must still expire
+        try Data("{".utf8).write(to: pi, options: .atomic)
+        precondition(statuses().last == "已过期") // don't reuse a previously parsed value
+        try writeSnapshot()
+        precondition(statuses().last == "剩余 80.0%")
+        try writePi(reset: 0)
+        precondition(statuses().last == "剩余 80.0%")
+        try writeSnapshot(reset: -60)
+        precondition(statuses().last == "已过期")
+        try writeSnapshot(eventAge: 300)
+        try writePi(age: 300)
+        precondition(statuses().last == "已过期")
+        try writePi(age: -61)
+        precondition(statuses().last == "已过期")
+        for invalid in [true, -1, 101, "20"] as [Any] {
+            try writePi(used: invalid)
+            precondition(statuses().last == "已过期")
+        }
+        try writePi(used: 100)
+        try writeSnapshot(age: 301)
+        precondition(statuses() == ["已过期", "已过期", "剩余 0.0%"])
+        try writeSnapshot()
+        precondition(statuses().last == "剩余 0.0%")
+        try Data("{".utf8).write(to: snapshot, options: .atomic)
+        precondition(statuses() == ["已过期", "已过期", "剩余 0.0%"])
+        print("Quota cache tests passed")
     }
 
     static func transcript(_ dir: URL) throws {
@@ -438,7 +546,182 @@ struct CollectorTests {
         precondition(PermissionBridge.makeRequest(form, client: .opencode) == nil)
     }
 
+    // Sample commands from Pi's iterm-approval.ts are input data only.
+    static func piTerminalPayload(_ operation: String, scope: String, risk: String, terminalOnly: Bool = false, tool: String = "bash") throws -> Data {
+        let rule = ["toolName": tool, "ruleContent": "本任务同目标 " + scope]
+        let suggestion: [String: Any] = ["type": "addRules", "behavior": "allow", "rules": [rule]]
+        return try JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest", "session_id": "pi_view", "cwd": "/tmp", "tool_name": tool,
+            "tool_input": ["risk": risk, "operation": operation], "permission_suggestions": [suggestion],
+            "terminal_only": terminalOnly
+        ] as [String: Any])
+    }
+
+    static func piTerminalApprovals() throws {
+        func valid(_ cmd: String, _ scope: String, _ risk: String) -> Bool {
+            let data = try! piTerminalPayload(cmd, scope: scope, risk: risk)
+            return PermissionBridge.makeRequest(data, client: .pi)?.canAllowSimilar == true
+        }
+        let read = "/Applications/iTerm.app/Contents/Resources/utilities/it2 session read --session 12345678-ABCD-4000-A000-000000000001 --lines "
+        for n in [0, 1, 16, 20, 21] {
+            let cmd = read + String(n)
+            precondition(valid(cmd, cmd, "仅本轮读取此终端末尾 \(n) 行") == (1...20).contains(n))
+        }
+        let risk = "仅本轮读取此终端末尾 16 行"
+        let cmd = read + "16"
+        precondition(!valid(cmd, read + "20", risk))
+        precondition(!valid(cmd, cmd, "仅本轮读取此终端末尾 1 行"))
+        for bad in [cmd + "\n", cmd + "; pwd", cmd.replacingOccurrences(of: "12345678", with: "INVALID!")] {
+            precondition(!valid(bad, bad, risk))
+        }
+        let restricted = try piTerminalPayload(cmd, scope: cmd, risk: risk, terminalOnly: true)
+        let terminal = PermissionBridge.makeRequest(restricted, client: .pi)!
+        precondition(!terminal.canAllowSimilar && PermissionBridge.hookOutput(for: .allow, request: terminal) == nil)
+
+        let tty = "12345678-ABCD-4000-A000-000000000001 /dev/ttys007"
+        let tailRisk = "仅本轮读取此终端末尾 6 行"
+        let footer = """
+        /usr/bin/osascript -e 'tell application "iTerm2"
+         if not running then return "not running"
+         repeat with w in windows
+          repeat with t in tabs of w
+           repeat with s in sessions of t
+            if unique ID of s is "12345678-ABCD-4000-A000-000000000001" and tty of s is "/dev/ttys007" then
+             set here to (unique ID of current session of w is unique ID of s)
+             set screenText to (get contents of s) as text
+             tell current application to set lineList to paragraphs of screenText
+             set tailText to ""
+             repeat with n from -6 to -1
+              set tailText to tailText & (item n of lineList) & linefeed
+             end repeat
+             return (id of w as text) & "|" & (here as text) & "|" & (count of sessions of t) & "|" & (rows of s) & "|" & (columns of s) & linefeed & tailText
+            end if
+           end repeat
+          end repeat
+         end repeat
+         return "not found"
+        end tell'
+        """
+        let legacy = footer.replacingOccurrences(
+            of: "set screenText to (get contents of s) as text\n     tell current application to set lineList to paragraphs of screenText",
+            with: "set lineList to paragraphs of (contents of s)")
+        precondition(valid(footer, tty, tailRisk) && valid(legacy, tty, tailRisk))
+        precondition(!valid(footer, tty + "0", tailRisk))
+        precondition(!valid(footer.replacingOccurrences(of: "-6 to -1", with: "-7 to -1"), tty, tailRisk))
+
+        let scope = "12345678-ABCD-4000-A000-000000000001 52, /dev/ttys007, 1, 58, 204, 1, 45, 2057, 1330 bottom=124"
+        let captureRisk = "仅本轮截取 iTerm 窗口 52 底部 124px，单窗格，写入临时 PNG"
+        let capture = """
+        set -e
+        test "$(/usr/bin/osascript -e 'tell application "iTerm2"
+         if not running then return "not running"
+         repeat with w in windows
+          if unique ID of current session of w is "12345678-ABCD-4000-A000-000000000001" then
+           set s to current session of w
+           return {id of w, tty of s, (count of sessions of current tab of w), rows of s, columns of s, bounds of w}
+          end if
+         end repeat
+         return "not visible"
+        end tell')" = '52, /dev/ttys007, 1, 58, 204, 1, 45, 2057, 1330'
+        /usr/bin/swift - <<'SWIFT'
+        import AppKit
+        import ScreenCaptureKit
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let w = content.windows.first(where: { $0.windowID == 52 && $0.owningApplication?.bundleIdentifier == "com.googlecode.iterm2" && $0.frame.width == 2056 && $0.frame.height == 1285 }) else {fatalError("window changed")}
+        let filter = SCContentFilter(desktopIndependentWindow: w)
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.sourceRect = CGRect(x:0,y:1161,width:2056,height:124)
+        config.width = 2056
+        config.height = 124
+        let img = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pi-footer-"+UUID().uuidString+".png")
+        try NSBitmapImageRep(cgImage:img).representation(using:.png,properties:[:])!.write(to:url,options:.withoutOverwriting)
+        print(url.path)
+        SWIFT
+        """
+        precondition(valid(capture, scope, captureRisk))
+        for changed in ["12345678", "52,", "ttys007", "bottom=124"] {
+            precondition(!valid(capture, scope.replacingOccurrences(of: changed, with: changed + "1"), captureRisk))
+        }
+        for bad in [capture + "\npwd", capture.replacingOccurrences(of: "y:1161", with: "y:0"),
+                    capture.replacingOccurrences(of: "withoutOverwriting", with: "atomic"),
+                    capture.replacingOccurrences(of: "windowID == 52", with: "windowID == 53")] {
+            precondition(!valid(bad, scope, captureRisk))
+        }
+        precondition(!valid(capture.replacingOccurrences(of: ", 1, 58,", with: ", 2, 58,"),
+                            scope.replacingOccurrences(of: ", 1, 58,", with: ", 2, 58,"), captureRisk))
+        let oversized = capture.replacingOccurrences(of: "124", with: "201").replacingOccurrences(of: "1161", with: "1084")
+        precondition(!valid(oversized, scope.replacingOccurrences(of: "124", with: "201"),
+                            captureRisk.replacingOccurrences(of: "124", with: "201")))
+    }
+
+    static func piRuleApprovals() throws {
+        func parse(_ operation: String, _ scope: String, _ risk: String, tool: String = "bash",
+                   terminal: Bool = false) -> PendingApproval? {
+            let data = try! piTerminalPayload(operation, scope: scope, risk: risk, terminalOnly: terminal, tool: tool)
+            return PermissionBridge.makeRequest(data, client: .pi)
+        }
+
+        let suite = "固定 Pi 测试", suiteRisk = "本轮同目标仅复用固定 Pi 测试入口；扩展代码或测试变化后重审"
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let cmd = "/opt/homebrew/bin/node \(home)/.pi/agent/extensions/lib/run-tests.mjs"
+        func command(_ text: String) -> String {
+            let data = try! JSONSerialization.data(withJSONObject: ["command": text, "timeout": 100] as [String: Any])
+            return String(decoding: data, as: UTF8.self)
+        }
+        let valid = parse(command(cmd), suite, suiteRisk)
+        precondition(valid?.canAllowSimilar == true && valid?.allowSimilarSummary == "bash(本任务同目标 固定 Pi 测试)")
+        for bad in [cmd + " --help", cmd + "; pwd", cmd + "\n", cmd.replacingOccurrences(of: "/opt/homebrew/bin/node", with: "node"),
+                    cmd.replacingOccurrences(of: home, with: "/other-home")] {
+            precondition(parse(command(bad), suite, suiteRisk) == nil)
+        }
+        precondition(parse(command(cmd), suite, "普通读取") == nil)
+        precondition(parse("{}", suite, suiteRisk) == nil)
+        let host = "a.example.org", probeRisk = "HTTPS 状态查询：仅本轮同站点根路径 HEAD，不跟随跳转"
+        let prefix = "/usr/bin/curl -q -sSI --max-time 10 -o /dev/null -w '%{http_code}' https://"
+        let probe = prefix + host + "/"
+        precondition(parse(probe, host, probeRisk)?.canAllowSimilar == true)
+        for bad in [probe + " -L", probe + "?q=1", probe + "; pwd", probe + "\n", prefix + "b.example.org/",
+                    probe.replacingOccurrences(of: "-sSI", with: "-sS")] {
+            precondition(parse(bad, host, probeRisk) == nil)
+        }
+        for badHost in ["localhost", "a..example.org", "a.example.org:443", "x@a.example.org", "a.example.org/test"] {
+            precondition(parse(prefix + badHost + "/", badHost, probeRisk) == nil)
+        }
+
+        let skill = home + "/.agents/skills/example"
+        for tool in ["grep", "find"] {
+            let query = "{\"path\":\"\(skill)/docs\",\"limit\":1000}"
+            precondition(parse(query, skill, "只读搜索", tool: tool)?.canAllowSimilar == true)
+            precondition(parse(query, skill + "2", "只读搜索", tool: tool) == nil)
+            precondition(parse(query.replacingOccurrences(of: "1000", with: "1001"), skill, "只读搜索", tool: tool) == nil)
+        }
+        for tool in ["edit", "write"] {
+            let path = "/private/tmp/abcdef/PanelTests.swift"
+            let detail = "\"\(path)\" · " + (tool == "edit" ? "替换 1 处" : "写入 10 字节")
+            precondition(parse(detail, path, "文件操作", tool: tool)?.canAllowSimilar == true)
+            precondition(parse(detail, path + ".old", "文件操作", tool: tool) == nil)
+        }
+        precondition(parse(command("swift test"), "swift test", "编译测试")?.canAllowSimilar == true)
+        let once = parse(command("pwd"), "未来查询", "测试")!
+        precondition(!once.canAllowSimilar && once.suggestionsData == nil && once.allowSimilarSummary == nil)
+        precondition(once.details.contains("pwd"))
+        precondition(PermissionBridge.hookOutput(for: .allowSimilar, request: once) == nil)
+        precondition(PermissionBridge.hookOutput(for: .allow, request: once) == Data("allow".utf8))
+        precondition(PermissionBridge.hookOutput(for: .deny, request: once) == Data("deny".utf8))
+        let terminal = parse(command("pwd"), "未来查询", "测试", terminal: true)!
+        precondition(terminal.terminalOnly && PermissionBridge.hookOutput(for: .allow, request: terminal) == nil)
+        for bad in ["", "  ", "{", "{}", "pwd\u{202E}", "a\u{0000}b", "[已隐藏]"] {
+            precondition(parse(bad, "未来查询", "测试") == nil)
+        }
+        print("PASS Pi grants: fixed suite, HTTPS, search, files, terminal, legacy builds, single-use fallback")
+    }
+
     static func piApprovals() throws {
+        try piTerminalApprovals()
+        try piRuleApprovals()
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let bridge = PermissionBridge(root: root)
@@ -451,17 +734,21 @@ struct CollectorTests {
             guard let bridge, let request = bridge.pendingRequests().first else { return }
             precondition(request.session == session)
             precondition(DataCollector.applyingApprovals([request], to: [task]).first?.approvals == [request])
-            if request.tool == "edit" {
+            let once = request.tool == "bash" && request.details.contains("未来查询")
+            if once { precondition(!bridge.submit(.allowSimilar, for: request)) }
+            let scoped = request.tool == "edit" || (request.tool == "bash" && !once)
+            if scoped {
                 precondition(request.canAllowSimilar && request.allowSimilarSummary?.contains("本任务同目标") == true)
             } else {
                 precondition(!request.canAllowSimilar)
             }
-            let decision: ApprovalChoice = request.tool == "edit" ? .allowSimilar : ApprovalChoice(rawValue: request.tool)!
+            let decision: ApprovalChoice = scoped ? .allowSimilar : (once ? .allow : ApprovalChoice(rawValue: request.tool)!)
             precondition(bridge.submit(decision, for: request))
             precondition(!bridge.submit(.allow, for: request))
         } onMissingSession: { done in done() }
 
-        for (choice, expected) in [("edit", "allowSimilar"), ("allow", "allow"), ("deny", "deny"), ("terminal", "terminal")] {
+        for (choice, expected) in [("edit", "allowSimilar"), ("bash", "allowSimilar"), ("suite", "allowSimilar"),
+                                   ("unknown", "allow"), ("allow", "allow"), ("deny", "deny"), ("terminal", "terminal")] {
             let hook = Process(), input = Pipe(), output = Pipe()
             hook.executableURL = Bundle.main.executableURL
             hook.arguments = ["--test-pi", root.path]
@@ -472,10 +759,23 @@ struct CollectorTests {
             ,
              "permission_suggestions":[{"type":"addRules","rules":[{"toolName":"edit","ruleContent":"本任务同目标 /tmp/a.ts"}],"behavior":"allow"}]
             """ : ""
-            let data = Data("""
-            {"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"\(choice)",
-             "tool_input":{"risk":"普通文件修改","operation":"目标：/tmp/a.ts"}\(suggestions)}
-            """.utf8)
+            let read = "/Applications/iTerm.app/Contents/Resources/utilities/it2 session read --session 12345678-ABCD-4000-A000-000000000001 --lines 20"
+            let data: Data
+            switch choice {
+            case "bash":
+                data = try piTerminalPayload(read, scope: read, risk: "仅本轮读取此终端末尾 20 行")
+            case "suite":
+                let runner = FileManager.default.homeDirectoryForCurrentUser.path + "/.pi/agent/extensions/lib/run-tests.mjs"
+                data = try piTerminalPayload("{\"command\":\"/opt/homebrew/bin/node \(runner)\",\"timeout\":100}",
+                    scope: "固定 Pi 测试", risk: "本轮同目标仅复用固定 Pi 测试入口；扩展代码或测试变化后重审")
+            case "unknown":
+                data = try piTerminalPayload(#"{"command":"pwd"}"#, scope: "未来查询", risk: "未来查询")
+            default:
+                data = Data("""
+                {"hook_event_name":"PermissionRequest","session_id":"pi_view","cwd":"/tmp","tool_name":"\(choice)",
+                 "tool_input":{"risk":"普通文件修改","operation":"目标：/tmp/a.ts"}\(suggestions)}
+                """.utf8)
+            }
             input.fileHandleForWriting.write(data)
             input.fileHandleForWriting.closeFile()
             hook.waitUntilExit()

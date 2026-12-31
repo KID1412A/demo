@@ -19,6 +19,7 @@ def fixture(label,mode='normal'):
     info=app/'Contents/Info.plist'
     obj=plistlib.loads(info.read_bytes())
     obj.update(FixtureMode=mode,FixtureLabel=label)
+    (app/d.RECEIPT).write_text(json.dumps(d.receipt(),sort_keys=True))
     info.write_bytes(plistlib.dumps(obj))
     d.run('/usr/bin/codesign','--force','--deep','--sign','-',app)
     d.seal(folder,d.inputs())
@@ -376,8 +377,171 @@ def run_all():
     assert not d.running() and current()==new
     print('PASS stale release rejected and deliberate quit preserved',flush=True)
 
+
+def client_worker(out, phase):
+    # Never terminate a real user process. Only this disposable worker can reach this branch.
+    assert src==root/'src' and d.APP.parent==root/'Applications'
+    def interrupt(at):
+        if at==phase:os.kill(os.getpid(),signal.SIGKILL)
+    d.switch(out,plan=d.plan_clients('install',shell=True),checkpoint=interrupt)
+
+
+def client_tests():
+    assert src==root/'src' and not d.APP.exists() and not d.running()
+    # A timeout may only repeat read-only checks on the same process.
+    from unittest.mock import patch
+    import socket
+    with patch.object(d,'check',side_effect=[socket.timeout(),None,None]) as checks, \
+         patch.object(d,'running',return_value=[9123]),patch.object(d,'same_process',return_value=True):
+        d.confirm_restored(9123)
+        assert checks.call_count==3
+    with patch.object(d,'check',side_effect=socket.timeout()) as checks, \
+         patch.object(d,'running',return_value=[9124]):
+        try:d.confirm_restored(9123)
+        except socket.timeout:pass
+        else:raise AssertionError('unexpected retry after PID changed')
+        assert checks.call_count==1
+    print('PASS rollback retries only transient timeouts on a verified unchanged PID',flush=True)
+
+    cli=[sys.executable,'-I','-B',str(src/'deploy.py')]
+    def invoke(*args, fails=False):
+        result=sp.run(cli+list(args),text=True,capture_output=True,timeout=320)
+        assert bool(result.returncode)==fails,(result.returncode,result.stderr[-600:])
+        return result.stdout+result.stderr
+    def preview(*args):
+        status=invoke(*args,'--dry-run')
+        assert 'Plan: ' in status
+        return status.split('Plan: ')[-1].strip()
+
+    # Replace only the private copy's GUI entry; all builds use the synthetic panel.
+    (src/'AppMain.swift').write_text((root/'Entry.swift').read_text()+'\n'+(src/'Tests/DeployFixture.swift').read_text())
+    shell=d.HOME/'.zshrc'
+    shell.write_text('# unrelated local settings')
+    original=shell.read_bytes()
+    plan=preview('--install','--with-shell')
+    assert not d.APP.exists() and not d.STATE.exists() and shell.read_bytes()==original
+    shell.write_bytes(original+b'\n# concurrent')
+    assert 'stale' in invoke('--install','--with-shell','--confirm',plan,fails=True)
+    shell.write_bytes(b'alias codex=custom\n')
+    assert 'conflict' in invoke('--install','--with-shell','--dry-run',fails=True)
+    shell.write_bytes(original)
+    client=d.HOME/d.CLIENTS['pi/lib/observer.ts']
+    client.parent.mkdir(parents=True)
+    client.symlink_to(shell)
+    assert 'refusing link' in invoke('--install','--dry-run',fails=True)
+    client.unlink()
+    os.link(shell,client)
+    assert 'refusing link' in invoke('--install','--dry-run',fails=True)
+    client.unlink()
+    print('PASS preview, stale plan, shell conflict and hostile client paths',flush=True)
+    # Simulate a crash before and after publication. No initial app or client must remain.
+    out=fixture('fresh')
+    for phase in ('client:codex/statusline.py','swapped','started'):
+        prior=set(d.STATE.glob('switch-*'))
+        proc=sp.Popen([sys.executable,'-I',str(Path(__file__).resolve()),'client-worker',str(out),phase],
+                      start_new_session=True)
+        assert proc.wait(timeout=55)==-signal.SIGKILL
+        tx,=set(d.STATE.glob('switch-*'))-prior
+        wait(lambda:'RESTORED' in (tx/'recovery.log').read_text(),50)
+        assert not d.APP.exists() and not d.running() and shell.read_bytes()==original
+        assert not any((d.HOME/p).exists() for p in d.CLIENTS.values())
+        print('PASS interrupted first install rollback:',phase,flush=True)
+    bad=fixture('bad','crash')
+    expect_failure(lambda:d.switch(bad,plan=d.plan_clients('install',shell=True)),'exited')
+    assert not d.APP.exists() and shell.read_bytes()==original
+    args=['--install','--with-shell']
+    invoke(*args,'--confirm',preview(*args))
+    release=current();pid=health(release)
+    assert shell.read_bytes()==d.append_shell(original)
+    assert 'no files changed' in invoke(*args,'--confirm',preview(*args))
+    assert health(release)==pid and shell.read_bytes().count(b'observer.zsh')==2
+    assert 'Config: check' in invoke('--doctor',fails=True)
+    print('PASS CLI install, duplicate install is a no-op, missing config reported',flush=True)
+
+    repair=['--repair-clients']
+    original_client=client.read_bytes()
+    client.unlink()
+    invoke(*repair,'--confirm',preview(*repair))
+    assert client.read_bytes()==original_client and health(release)==pid
+    client.write_bytes(b'customized\n')
+    assert 'conflict' in invoke(*repair,'--dry-run',fails=True)
+    replace=repair+['--replace-client','pi/lib/observer.ts']
+    stale=preview(*replace)
+    client.write_bytes(b'new user edit\n')
+    assert 'stale' in invoke(*replace,'--confirm',stale,fails=True)
+    def fail(phase):
+        if phase=='client:pi/lib/observer.ts':raise RuntimeError('repair interruption')
+    expect_failure(lambda:d.switch(None,plan=d.plan_clients('repair',['pi/lib/observer.ts']),checkpoint=fail),
+                   'repair interruption')
+    assert client.read_bytes()==b'new user edit\n' and health(release)==pid
+    invoke(*replace,'--confirm',preview(*replace))
+    assert client.read_bytes()==original_client and health(release)==pid
+    print('PASS explicit repair, stale overwrite rejected, client-only rollback keeps PID',flush=True)
+
+    source=src/'Clients/pi/lib/observer.ts'
+    source.write_bytes(original_client+b'\n// isolated candidate\n')
+    assert 'cannot prove' in invoke(*repair,'--dry-run',fails=True)
+    plan=d.plan_clients('upgrade')
+    assert next(row for row in plan['rows'] if row['name']=='pi/lib/observer.ts')['status']=='previous release'
+    bad=fixture('upgrade-crash','crash')
+    expect_failure(lambda:d.switch(bad,plan=plan),'exited')
+    assert client.read_bytes()==original_client and health(release)!=pid
+    good=fixture('coordinated')
+    d.switch(good,plan=d.plan_clients('upgrade'))
+    assert client.read_bytes()==source.read_bytes()
+    pid=health(current())
+    assert 'No foreground sessions verified' in invoke('--doctor',fails=True)
+    def write(rel,value):
+        path=d.HOME/rel
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(value)
+        return path
+    for kind,rel in [('codex','.codex/hooks.json'),('claude','.claude/settings.json')]:
+        command='/Applications/AgentTaskObserver.app/Contents/MacOS/AgentTaskObserver --permission-hook '+kind
+        write(rel,json.dumps(dict(hooks=dict(PermissionRequest=[dict(hooks=[dict(command=command)])]))))
+    write('.config/iterm2/it2','').chmod(0o700)
+    write('.pi/agent/extensions/prompt.ts','import "./lib/observer.ts";')
+    write('.pi/agent/extensions/approval-gate.ts','AgentTaskObserver')
+    for leaf in ('reporting.ts','outcomes.ts','catpaw-response.ts'):
+        write('.pi/agent/extensions/lib/'+leaf,'// test')
+    plugin='.config/opencode/plugins/claude-statusline/'
+    write('.config/opencode/cli.json',json.dumps(dict(plugins=[dict(package='./plugins/claude-statusline')])))
+    write(plugin+'package.json',json.dumps(dict(exports={'./tui':'./tui.tsx'})))
+    for rel in (plugin+'observer-approvals.mjs',plugin+'session-state.mjs','.config/opencode/scripts/statusline.mjs'):
+        write(rel,'// test')
+    config='[mcp_servers.claude_statusline]\nargs = ["-I","-u","%s/.codex/statusline.py"]\n'
+    write('.codex/config.toml',config % '/wrong-home')
+    assert 'Codex statusline path' in invoke('--doctor',fails=True)
+    write('.codex/config.toml',config % d.HOME)
+    assert 'No foreground sessions verified' in invoke('--doctor')
+    print('PASS HOME-sensitive entry checks, no fabricated foreground coverage',flush=True)
+    d.stop(pid)
+    print('PASS client/version mismatch, coordinated upgrade failure rollback and success',flush=True)
+
+
+def isolated_clients():
+    # This second lab has no app, previous client files, preferences or live session.
+    with tempfile.TemporaryDirectory(dir='/private/tmp',prefix='ato-safe.') as tmp:
+        blank=Path(tmp).resolve()
+        for folder in ('home','tmp','Applications','src'):
+            (blank/folder).mkdir(mode=0o700)
+        for item in ('template','Fixture','Entry.swift'):
+            (shutil.copytree if (root/item).is_dir() else shutil.copy2)(root/item,blank/item)
+        for item in src.iterdir():
+            if item.name in ('Clients','Tests'):
+                shutil.copytree(item,blank/'src'/item.name)
+            elif item.is_file() and not item.name.startswith('.'):
+                shutil.copy2(item,blank/'src'/item.name)
+        env=dict(os.environ,ATO_LAB=str(blank),HOME=str(blank/'home'),
+                 CFFIXED_USER_HOME=str(blank/'home'),TMPDIR=str(blank/'tmp')+'/')
+        sp.run([sys.executable,'-I','-B','-u','Tests/deployment.py','clients'],
+               env=env,cwd=blank/'src',timeout=540,check=True)
+
 if __name__=='__main__':
-    if sys.argv[1]=='worker':worker(Path(sys.argv[2]),sys.argv[3])
+    if sys.argv[1]=='client-worker':client_worker(Path(sys.argv[2]),sys.argv[3])
+    elif sys.argv[1]=='clients':client_tests()
+    elif sys.argv[1]=='isolated-clients':isolated_clients()
+    elif sys.argv[1]=='worker':worker(Path(sys.argv[2]),sys.argv[3])
     elif sys.argv[1]=='smoke':smoke()
     elif sys.argv[1]=='all':run_all()
     else:raise SystemExit(64)

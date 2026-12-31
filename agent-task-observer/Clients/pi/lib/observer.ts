@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { Terminal } from '@earendil-works/pi-tui';
 import { outcomes } from './outcomes.ts';
-import { requestedModel } from './reporting.ts';
+import { redactSecrets, requestedModel } from './reporting.ts';
 
 const dir = join(homedir(), 'Library/Caches/com.local.AgentTaskObserver');
 const file = join(dir, `pi-${process.pid}.json`);
-const short = (s = '') => Array.from(s.slice(0, 480).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()).slice(0, 120).join('');
+const short = (s = '') => Array.from(redactSecrets(s).slice(0, 480).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim()).slice(0, 120).join('');
 
 export function observer(pi: ExtensionAPI) {
   const correctStatus = outcomes(pi);

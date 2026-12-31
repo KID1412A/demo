@@ -11,6 +11,8 @@ final class ObserverModel: ObservableObject {
     }
     // Keep the unmerged collected order so unpinning restores a task's original slot immediately.
     private var baseSnapshot: DashboardSnapshot?
+    // Historical pins are not live sessions. Never use their saved state for the review.
+    @Published private(set) var reviewActivity: [String: String] = [:]
     var onBannerLayoutChanged: (() -> Void)?
     private var lastBannerLayoutKey: (count: Int, hasApprovals: Bool, layout: BannerLayoutMode) = (-1, false, .auto)
 
@@ -301,6 +303,8 @@ final class ObserverModel: ObservableObject {
     private func publish(_ snap: DashboardSnapshot) {
         // Use live requests even when the collection began before a grant or cancellation.
         let liveTasks = DataCollector.applyingApprovals(PermissionBridge.live.pendingRequests(), to: snap.tasks)
+        let activity = WorkReviewWindow.activity(liveTasks)
+        if reviewActivity != activity { reviewActivity = activity }
         let tasks = PinnedSessionsStore.shared.merging(liveTasks)
         let previousTasks = snapshot.tasks
         let previousApprovalIDs = Set(previousTasks.flatMap { $0.approvals.map(\.id) })
@@ -403,6 +407,7 @@ struct ObserverRootView: View {
     var onOpenWebUI: () -> Void = {}
     var onCopyWebURL: () -> String = { "" }
     var onShowPairingQR: () -> Void = {}
+    var onShowReview: () -> Void = {}
     var webModeProvider: () -> WebAccessMode = { .privateLAN }
     var onSelectWebMode: (WebAccessMode) -> Void = { _ in }
     var onRotateToken: () -> Void = {}
@@ -415,7 +420,6 @@ struct ObserverRootView: View {
     @State private var jumpNotice: (taskID: String, sessionID: String, text: String)?
     @State private var actionNotice: (id: UUID, text: String)?
     @State private var showSessionHistory = false
-    @State private var showReview = false
     @State private var replyingTaskID: String?
     @State private var replyDraft: String = ""
     @State private var sendingTaskID: String?
@@ -468,7 +472,6 @@ struct ObserverRootView: View {
                 closeQuickReply()
             }
         }
-        .sheet(isPresented: $showReview) { WorkReviewView() }
         .sheet(isPresented: $showSessionHistory) { SessionHistoryBrowser() }
         .contextMenu {
             if model.isDocked {
@@ -528,7 +531,7 @@ struct ObserverRootView: View {
                    ? "设置防休眠时间段（\(SleepSchedule.rangeLabel(startMinute: model.sleepStartMinute, endMinute: model.sleepEndMinute))）…"
                    : "设置防休眠时间段（当前全天）…", action: onConfigureSleepSchedule)
             Divider()
-            Button("工作回顾") { showReview = true }
+            Button("工作回顾", action: onShowReview)
             Button("全部历史会话") { showSessionHistory = true }
             Button(model.manualRefresh == .running ? "刷新中…" : "立即刷新") { model.refreshManually() }
                 .disabled(model.manualRefresh == .running)
@@ -704,7 +707,7 @@ struct ObserverRootView: View {
                     }.buttonStyle(.plain).help("全部历史会话")
                 }
                 Menu {
-                    Button("工作回顾") { showReview = true }
+                    Button("工作回顾", action: onShowReview)
                     if compact {
                         Button("全部历史会话") { showSessionHistory = true }
                         if model.hasActiveFilter {

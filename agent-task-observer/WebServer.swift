@@ -418,6 +418,8 @@ final class WebServer: @unchecked Sendable {
             handlePin(conn: conn, body: body)
         case ("POST", "/api/model"):
             handleModelSwitch(conn: conn, body: body)
+        case ("POST", "/api/session/new"):
+            handleNewSession(conn: conn, body: body)
         case ("POST", "/api/send"):
             handleSend(conn: conn, body: body)
         case ("POST", "/api/sleep"):
@@ -658,6 +660,46 @@ final class WebServer: @unchecked Sendable {
         }
         sendJSON(conn, status: ok ? "200 OK" : "409 Conflict",
                  object: ok ? ["ok": true] : ["ok": false, "error": "提交失败，审批可能已被处理"])
+    }
+
+    // Accessed on the connection queue. Never queue a second launch behind a
+    // slow Apple event, or retry an event whose outcome cannot be established.
+    private var launchingSession = false
+    private var recentLaunches: [UUID: TimeInterval] = [:]
+
+    private func handleNewSession(conn: NWConnection, body: Data) {
+        guard let request = try? JSONDecoder().decode(DataCollector.SessionLaunch.self, from: body) else {
+            sendJSON(conn, status: "400 Bad Request", object: ["error": "新建会话参数无效"])
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        recentLaunches = recentLaunches.filter { now - $0.value < 120 }
+        guard !launchingSession, recentLaunches[request.requestID] == nil,
+              !recentLaunches.values.contains(where: { now - $0 < 2 }) else {
+            sendJSON(conn, status: "409 Conflict", object: ["error": "正在处理或已处理新建请求，请先查看会话列表"])
+            return
+        }
+        launchingSession = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = DataCollector.startSession(request)
+            self.queue.async {
+                self.launchingSession = false
+                switch outcome {
+                case .invalid(let message):
+                    self.sendJSON(conn, status: "400 Bad Request", object: ["error": message])
+                case .needsConfirmation:
+                    self.sendJSON(conn, status: "409 Conflict", object: ["needsConfirmation": true])
+                case .unknown:
+                    self.recentLaunches[request.requestID] = now
+                    self.sendJSON(conn, status: "502 Bad Gateway", object: ["unknown": true,
+                        "error": "无法确认是否已创建。请先检查 Mac 上的 iTerm2 和自动化权限，避免重复发送。"])
+                case .created(let id):
+                    self.recentLaunches[request.requestID] = now
+                    Task { @MainActor in self.model?.refresh() }
+                    self.sendJSON(conn, status: "200 OK", object: ["ok": true, "targetId": id])
+                }
+            }
+        }
     }
 
     private func handleSend(conn: NWConnection, body: Data) {

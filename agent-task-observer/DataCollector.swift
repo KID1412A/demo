@@ -85,7 +85,8 @@ enum DataCollector {
     private static let collectionLock = NSLock()
     private static var previousTasks: [AgentTaskItem] = []
 
-    private static var previousQuotas: [QuotaInfo] = []
+    private static let quotaDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/com.litengfei.aiusagemonitor")
     private static var fileCache: [URL: (stamp: FileStamp, value: Any)] = [:]
     private static var usedFiles: Set<URL> = []
 
@@ -96,20 +97,20 @@ enum DataCollector {
         let nanos: Int
     }
 
-    private static func cached<T>(_ file: URL, load: () -> T?) -> T? {
+    private static func cached<T>(_ file: URL, reuseOnFailure: Bool = true, load: () -> T?) -> T? {
         usedFiles.insert(file)
         var sb = stat()
         guard stat(file.path, &sb) == 0 else { return nil }
         let stamp = FileStamp(inode: sb.st_ino, size: sb.st_size, seconds: sb.st_mtimespec.tv_sec, nanos: sb.st_mtimespec.tv_nsec)
         let old = fileCache[file]
         if old?.stamp == stamp, let value = old?.value as? T { return value }
-        guard let value = load() else { return old?.value as? T }
+        guard let value = load() else { return reuseOnFailure ? old?.value as? T : nil }
         fileCache[file] = (stamp, value)
         return value
     }
 
-    private static func json(_ url: URL) -> [String: Any]? {
-        cached(url) {
+    private static func json(_ url: URL, reuseOnFailure: Bool = true) -> [String: Any]? {
+        cached(url, reuseOnFailure: reuseOnFailure) {
             guard let data = try? Data(contentsOf: url) else { return nil }
             return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         }
@@ -118,14 +119,14 @@ enum DataCollector {
     static func collect(detailed: Bool = true) -> DashboardSnapshot {
         collectionLock.withLock {
             usedFiles.removeAll(keepingCapacity: true)
-            if detailed || previousQuotas.isEmpty { previousQuotas = loadQuotas() }
+            let quotas = loadQuotas(in: quotaDirectory, now: Date().timeIntervalSince1970)
             if let processes = ProcessTable.capture() {
                 previousTasks = loadTasks(processes: processes, detailed: detailed)
             } else {
                 previousTasks = previousTasks.filter { $0.orphanPid == nil }.map(displayOnly)
             }
             fileCache = fileCache.filter { usedFiles.contains($0.key) }
-            return DashboardSnapshot(quotas: previousQuotas, tasks: previousTasks, updatedAt: Date())
+            return DashboardSnapshot(quotas: quotas, tasks: previousTasks, updatedAt: Date())
         }
     }
 
@@ -168,37 +169,66 @@ enum DataCollector {
         )
     }
 
-    // MARK: - 1. Three-Platform Quotas (reuse OneAboveAllAI cache)
+    // MARK: - 1. Three-Platform Quotas
 
-    private static func loadQuotas() -> [QuotaInfo] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let path = home.appendingPathComponent("Library/Caches/com.litengfei.aiusagemonitor/last-snapshot.json")
-        var map: [AgentChannel: QuotaInfo] = [:]
-
-        if let root = json(path),
-           let platforms = root["platforms"] as? [[String: Any]] {
-            for p in platforms {
-                guard let name = p["name"] as? String else { continue }
-                let status = (p["quota_status"] as? String) ?? "未知"
-                let detail = (p["quota_detail"] as? String) ?? ""
-                let ch: AgentChannel?
-                switch name.lowercased() {
-                case "friday": ch = .friday
-                case "catpaw": ch = .catpaw
-                case "codex":  ch = .codex
-                default:       ch = nil
-                }
-                if let ch {
-                    let shortStatus = status
-                        .replacingOccurrences(of: "已登录 · 本周期", with: "")
-                        .replacingOccurrences(of: "已登录 · ", with: "")
-                    map[ch] = QuotaInfo(id: ch.rawValue, channel: ch, statusText: shortStatus, detailText: detail)
-                }
+    // Called under collectionLock. Reuse parsed files, but recheck age even on a compact scan.
+    static func loadQuotas(in directory: URL, now: TimeInterval) -> [QuotaInfo] {
+        let snapshot = json(directory.appendingPathComponent("last-snapshot.json"), reuseOnFailure: false)
+        let pi = json(directory.appendingPathComponent("pi-codex-quota.json"), reuseOnFailure: false)
+        func number(_ value: Any?) -> Double? {
+            guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+                  n.doubleValue.isFinite else { return nil }
+            return n.doubleValue
+        }
+        func fresh(_ timestamp: Double?) -> Bool {
+            guard let timestamp, timestamp > 0 else { return false }
+            return timestamp <= now + 60 && now - timestamp < 300
+        }
+        let platforms = snapshot?["platforms"] as? [[String: Any]] ?? []
+        let snapshotFresh = fresh(number(snapshot?["refreshed_at"]))
+        return [AgentChannel.friday, .catpaw, .codex].map { channel in
+            func quota(_ status: String, _ detail: String) -> QuotaInfo {
+                QuotaInfo(id: channel.rawValue, channel: channel, statusText: status, detailText: detail)
             }
+            let expired = quota("已过期", "暂无 5 分钟内的有效额度记录")
+            if channel == .codex, fresh(number(pi?["fetched_at"])),
+               let used = number(pi?["used_percent"]), (0...100).contains(used),
+               let reset = number(pi?["reset_at"]), reset > now {
+                let resetText = Date(timeIntervalSince1970: reset).formatted(date: .numeric, time: .shortened)
+                return quota(String(format: "剩余 %.1f%%", 100 - used),
+                             String(format: "Pi · 已用 %.1f%%，重置：%@", used, resetText))
+            }
+            guard snapshotFresh,
+                  let row = platforms.first(where: { ($0["name"] as? String)?.lowercased() == channel.rawValue.lowercased() }),
+                  let raw = row["quota_status"] as? String, !raw.isEmpty else { return expired }
+            let detail = row["quota_detail"] as? String ?? ""
+            let status = raw.replacingOccurrences(of: "已登录 · 本周期", with: "")
+                            .replacingOccurrences(of: "已登录 · ", with: "")
+            if status.hasPrefix("剩余") || status.contains("%") {
+                guard status.hasPrefix("剩余 "), status.hasSuffix("%"),
+                      let pct = Double(status.dropFirst(3).dropLast()), (0...100).contains(pct) else { return expired }
+                // A newly generated snapshot can still contain an old Codex event.
+                if channel == .codex && !fresh(codexRecordTime(detail, now: now)) { return expired }
+            } else if channel == .codex {
+                return expired
+            }
+            return quota(status, detail)
         }
-        return [AgentChannel.friday, .catpaw, .codex].map { ch in
-            map[ch] ?? QuotaInfo(id: ch.rawValue, channel: ch, statusText: "", detailText: "")
-        }
+    }
+
+    private static func codexRecordTime(_ detail: String, now: TimeInterval) -> TimeInterval? {
+        // The monitor writes local reset time (minute precision) and UTC event time.
+        guard let start = detail.range(of: "重置："), let separator = detail.range(of: "；记录："),
+              start.upperBound < separator.lowerBound, detail.hasSuffix(" UTC") else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy/M/d HH:mm"
+        guard let reset = formatter.date(from: String(detail[start.upperBound..<separator.lowerBound])),
+              reset.timeIntervalSince1970 > now else { return nil }
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let record = String(detail[separator.upperBound...].dropLast(4))
+        return formatter.date(from: record)?.timeIntervalSince1970
     }
 
     // MARK: - 2. Active Terminal & Background Daemon Agent Tasks
@@ -251,6 +281,85 @@ enum DataCollector {
         let path = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/iterm2/it2").path
         return FileManager.default.isExecutableFile(atPath: path) ? path : nil
+    }
+
+    struct SessionLaunch: Decodable {
+        enum Agent: String, Decodable { case claude, codex, pi, opencode }
+        let agentKind: Agent
+        let cwd: String
+        let prompt: String
+        let launchITerm: Bool
+        let requestID: UUID
+
+        enum Outcome: Equatable {
+            case invalid(String), needsConfirmation, unknown, created(String)
+        }
+
+        // iTerm parses the command into argv before zsh sees it. Keep all user data
+        // out of both parsers and decode each value as one quoted shell argument.
+        func command(directory: String, message: String) -> String {
+            func argument(_ text: String) -> String {
+                let encoded = Data(text.utf8).base64EncodedString()
+                return #""$(/bin/echo \#(encoded) | /usr/bin/base64 -D)""#
+            }
+            var invocation = agentKind.rawValue
+            if !message.isEmpty {
+                // A leading space prevents a CLI option, subcommand or Pi @file.
+                invocation += agentKind == .opencode
+                    ? " --prompt=" + argument(message)
+                    : " " + argument(" " + message)
+            }
+            return "builtin cd -- \(argument(directory)) && \(invocation)"
+        }
+
+        func start(running: Bool, execute: (String) -> String?) -> Outcome {
+            let message = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard prompt.utf8.count <= 8192, !prompt.utf8.contains(0) else {
+                return .invalid("首条消息不能包含空字符或超过 8 KB")
+            }
+            guard agentKind != .opencode || !message.isEmpty else {
+                return .invalid("请填写首条消息，以便 OpenCode 建立会话")
+            }
+            guard cwd.utf8.count <= 4096, cwd.rangeOfCharacter(from: .controlCharacters) == nil,
+                  cwd == "~" || cwd.hasPrefix("~/") || cwd.hasPrefix("/") else {
+                return .invalid("请使用 Mac 绝对路径、~ 或 ~/ 开头的目录")
+            }
+            let directory = (cwd as NSString).expandingTildeInPath
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory),
+                  isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: directory) else {
+                return .invalid("Mac 上的工作目录不存在或无法进入")
+            }
+            guard running || launchITerm else { return .needsConfirmation }
+            // Bind the command at creation, never type into a possibly switched tab.
+            // Login + interactive zsh loads PATH and the Codex observer function.
+            let shell = command(directory: directory, message: message)
+            let cmd = "/bin/zsh -lic \"\(DataCollector.appleScriptString(shell))\""
+            let check = launchITerm ? "launch" : "if not running then return \"stopped\""
+            let script = """
+            tell application "iTerm2"
+                \(check)
+                set agentCommand to "\(DataCollector.appleScriptString(cmd))"
+                if \(launchITerm ? "true" : "false") or (count of windows) is 0 then
+                    set newWindow to (create window with default profile command agentCommand)
+                    set newTerminal to first session of first tab of newWindow
+                else
+                    tell current window
+                        set newTab to (create tab with default profile command agentCommand)
+                    end tell
+                    set newTerminal to first session of newTab
+                end if
+                return unique ID of newTerminal
+            end tell
+            """
+            guard let result = execute(script), !result.isEmpty else { return .unknown }
+            return result == "stopped" ? .needsConfirmation : .created(result)
+        }
+    }
+
+    static func startSession(_ launch: SessionLaunch) -> SessionLaunch.Outcome {
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.googlecode.iterm2").isEmpty
+        return launch.start(running: running) { runAppleScript($0, timeout: 12) }
     }
 
     private static func loadTasks(processes: ProcessTable, detailed: Bool) -> [AgentTaskItem] {
@@ -3032,10 +3141,10 @@ enum DataCollector {
 
     private static let appleScriptQueue = DispatchQueue(label: "com.local.AgentTaskObserver.applescript")
 
-    private static func runAppleScript(_ source: String) -> String? {
+    private static func runAppleScript(_ source: String, timeout: Int = 3) -> String? {
         appleScriptQueue.sync {
             var error: NSDictionary?
-            guard let script = NSAppleScript(source: "with timeout of 3 seconds\n" + source + "\nend timeout") else { return nil }
+            guard let script = NSAppleScript(source: "with timeout of \(timeout) seconds\n" + source + "\nend timeout") else { return nil }
             let result = script.executeAndReturnError(&error)
             guard error == nil else { return nil }
             return result.stringValue ?? ""

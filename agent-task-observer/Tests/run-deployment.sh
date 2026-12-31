@@ -38,12 +38,13 @@ assert p.count('@main\nstruct AgentTaskObserverEntry')==1
 Path('../Entry.swift').write_text(p.replace('@main\nstruct AgentTaskObserverEntry','struct AgentTaskObserverEntry'))
 PY
 swiftc -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
-  ../Entry.swift Tests/DeployFixture.swift DataCollector.swift CodexRecovery.swift PanelUI.swift PermissionBridge.swift WebServer.swift PinnedSessionsStore.swift -o ../Fixture
+  ../Entry.swift Tests/DeployFixture.swift DataCollector.swift CodexRecovery.swift PanelUI.swift PermissionBridge.swift WebServer.swift PinnedSessionsStore.swift WorkReview.swift ReviewHistory.swift ReviewModels.swift -o ../Fixture
 swiftc -parse-as-library DataCollector.swift CodexRecovery.swift PermissionBridge.swift PinnedSessionsStore.swift Tests/CollectorTests.swift -lsqlite3 -o ../tests
 ../tests
-node --test Tests/web-history.test.mjs Tests/web-pinning.test.mjs Tests/web-pairing.test.mjs Tests/web-model.test.mjs
+node --test Tests/web-history.test.mjs Tests/web-pinning.test.mjs Tests/web-pairing.test.mjs Tests/web-model.test.mjs Tests/web-new-session.test.mjs
 /usr/bin/python3 -I -B -u Tests/deployment.py smoke
 /usr/bin/python3 -I -B -u Tests/deployment.py all
+/usr/bin/python3 -I -B -u Tests/deployment.py isolated-clients
 ../Fixture --check-listener
 cd "$SRC"
 /usr/bin/python3 -I -B - <<'PY'
