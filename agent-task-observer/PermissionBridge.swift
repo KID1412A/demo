@@ -617,42 +617,168 @@ final class PermissionBridge: @unchecked Sendable {
         unlink(largeRequestURL(root: root, id: id).path)
     }
 
-    // The panel only offers the scoped option; Pi revalidates the grant on every call.
-    private static func piSuggestion(_ value: Any?, tool: String, operation: String) -> Bool {
-        guard let value else { return true }
+    // Pi sends these operations as literal commands, not JSON. Rebuild the
+    // complete reviewed template from the proposed scope; never execute it here.
+    private static func piTerminalSuggestion(_ target: String, operation: String, risk: String) -> Bool {
+        guard target.utf8.count <= 256, operation.utf8.count <= 4096,
+              target.utf8.allSatisfy({ $0 < 128 }) else { return false }
+        if let read = target.wholeMatch(of: #/\/Applications\/iTerm\.app\/Contents\/Resources\/utilities\/it2 session read --session ([A-F0-9-]{36}) --lines ([1-9]|1[0-9]|20)/#) {
+            return UUID(uuidString: String(read.1)) != nil && operation.utf8.elementsEqual(target.utf8)
+                && risk == "仅本轮读取此终端末尾 \(read.2) 行"
+        }
+
+        let parts = target.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].count == 36, UUID(uuidString: String(parts[0])) != nil else { return false }
+        let id = parts[0], scope = parts[1]
+        if scope.wholeMatch(of: #/\/dev\/ttys[0-9]{3,5}/#) != nil {
+            guard risk == "仅本轮读取此终端末尾 6 行" else { return false }
+            let current = "set screenText to (get contents of s) as text\n     tell current application to set lineList to paragraphs of screenText"
+            let legacy = "set lineList to paragraphs of (contents of s)"
+            return [current, legacy].contains { read in
+                let command = """
+                /usr/bin/osascript -e 'tell application "iTerm2"
+                 if not running then return "not running"
+                 repeat with w in windows
+                  repeat with t in tabs of w
+                   repeat with s in sessions of t
+                    if unique ID of s is "\(id)" and tty of s is "\(scope)" then
+                     set here to (unique ID of current session of w is unique ID of s)
+                     \(read)
+                     set tailText to ""
+                     repeat with n from -6 to -1
+                      set tailText to tailText & (item n of lineList) & linefeed
+                     end repeat
+                     return (id of w as text) & "|" & (here as text) & "|" & (count of sessions of t) & "|" & (rows of s) & "|" & (columns of s) & linefeed & tailText
+                    end if
+                   end repeat
+                  end repeat
+                 end repeat
+                 return "not found"
+                end tell'
+                """
+                return operation.utf8.elementsEqual(command.utf8)
+            }
+        }
+
+        // Window, tty, single pane, grid, bounds and bottom strip are all bound
+        // to the same session. The script rechecks visibility and size at capture.
+        guard let box = scope.wholeMatch(of: #/(([1-9][0-9]{0,9}), \/dev\/ttys[0-9]{3,5}, 1, [1-9][0-9]{0,3}, [1-9][0-9]{0,3}, (-?[0-9]{1,6}), (-?[0-9]{1,6}), (-?[0-9]{1,6}), (-?[0-9]{1,6})) bottom=([1-9][0-9]{0,2})/#),
+              let x = Int(box.3), let y = Int(box.4), let right = Int(box.5), let bottom = Int(box.6),
+              let strip = Int(box.7) else { return false }
+        let width = right - x, height = bottom - y
+        guard (1...8192).contains(width), (1...8192).contains(height),
+              (1...200).contains(strip), strip < height,
+              risk == "仅本轮截取 iTerm 窗口 \(box.2) 底部 \(strip)px，单窗格，写入临时 PNG" else { return false }
+        let command = """
+        set -e
+        test "$(/usr/bin/osascript -e 'tell application "iTerm2"
+         if not running then return "not running"
+         repeat with w in windows
+          if unique ID of current session of w is "\(id)" then
+           set s to current session of w
+           return {id of w, tty of s, (count of sessions of current tab of w), rows of s, columns of s, bounds of w}
+          end if
+         end repeat
+         return "not visible"
+        end tell')" = '\(box.1)'
+        /usr/bin/swift - <<'SWIFT'
+        import AppKit
+        import ScreenCaptureKit
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let w = content.windows.first(where: { $0.windowID == \(box.2) && $0.owningApplication?.bundleIdentifier == "com.googlecode.iterm2" && $0.frame.width == \(width) && $0.frame.height == \(height) }) else {fatalError("window changed")}
+        let filter = SCContentFilter(desktopIndependentWindow: w)
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.sourceRect = CGRect(x:0,y:\(height-strip),width:\(width),height:\(strip))
+        config.width = \(width)
+        config.height = \(strip)
+        let img = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pi-footer-"+UUID().uuidString+".png")
+        try NSBitmapImageRep(cgImage:img).representation(using:.png,properties:[:])!.write(to:url,options:.withoutOverwriting)
+        print(url.path)
+        SWIFT
+        """
+        return operation.utf8.elementsEqual(command.utf8)
+    }
+
+    // Pi alone decides whether a grant may be reused. An unsupported scope
+    // must never reach either the panel or the hook as an allowSimilar option.
+    private enum PiGrant { case scoped, once, invalid }
+
+    private static func piSuggestion(_ value: Any?, tool: String, risk: String, operation: String) -> PiGrant {
+        guard let value else { return .once }
         guard let list = value as? [[String: Any]], list.count == 1, let entry = list.first,
-              entry["type"] as? String == "addRules", entry["behavior"] as? String == "allow",
+              entry.count == 3, entry["type"] as? String == "addRules", entry["behavior"] as? String == "allow",
               let rules = entry["rules"] as? [[String: Any]], rules.count == 1, let rule = rules.first,
-              rule["toolName"] as? String == tool, let content = rule["ruleContent"] as? String,
-              content.hasPrefix("本任务同目标 ") else { return false }
+              rule.count == 2, rule["toolName"] as? String == tool, let content = rule["ruleContent"] as? String,
+              content.hasPrefix("本任务同目标 ") else { return .invalid }
         let target = String(content.dropFirst("本任务同目标 ".count))
-        if tool == "edit" || tool == "write" { return target.hasPrefix("/") }
-        guard let data = operation.data(using: .utf8),
-              let args = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              visibleText(target) == target, !target.contains("\n") else { return .invalid }
+
+        if tool == "edit" || tool == "write" {
+            guard target.hasPrefix("/"), !target.split(separator: "/").contains("..") else { return .invalid }
+            // Current Pi quotes the path; older clients used the literal 目标： prefix.
+            if operation == "目标：" + target { return .scoped }
+            guard let end = operation.range(of: " · ", options: .backwards),
+                  let path = try? JSONDecoder().decode(String.self, from: Data(operation[..<end.lowerBound].utf8)),
+                  path == target else { return .invalid }
+            return .scoped
+        }
+
+        let args = operation.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(operation.utf8)) as? [String: Any]) : nil
         if tool == "bash" {
+            let cmd = args?["command"] as? String
+            if target == "固定 Pi 测试" {
+                let runner = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/extensions/lib/run-tests.mjs")
+                guard risk == "本轮同目标仅复用固定 Pi 测试入口；扩展代码或测试变化后重审",
+                      let args, Set(args.keys).isSubset(of: ["command", "timeout"]),
+                      cmd == "/opt/homebrew/bin/node " + runner.path else { return .invalid }
+                return .scoped
+            }
+            if risk == "HTTPS 状态查询：仅本轮同站点根路径 HEAD，不跟随跳转" || operation.hasPrefix("/usr/bin/curl ") {
+                let prefix = "/usr/bin/curl -q -sSI --max-time 10 -o /dev/null -w '%{http_code}' https://"
+                guard risk == "HTTPS 状态查询：仅本轮同站点根路径 HEAD，不跟随跳转",
+                      target.utf8.count <= 253,
+                      target.wholeMatch(of: #/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}/#) != nil,
+                      operation.utf8.elementsEqual((prefix + target + "/").utf8) else { return .invalid }
+                return .scoped
+            }
+            if operation.hasPrefix("/Applications/iTerm.app/") || operation.hasPrefix("/usr/bin/osascript ") ||
+                operation.hasPrefix("set -e\n") || risk.hasPrefix("仅本轮读取此终端") || risk.hasPrefix("仅本轮截取 iTerm") {
+                return piTerminalSuggestion(target, operation: operation, risk: risk) ? .scoped : .invalid
+            }
             let builds = ["mvn test","mvn compile","./mvnw test","./mvnw compile","gradle test","./gradlew test",
                           "npm test","npm run build","node --test","swift test","swift build","go test ./...","cargo test","cargo build"]
-            if builds.contains(target) && args["command"] as? String == target { return true }
+            if builds.contains(target) { return cmd == target ? .scoped : .invalid }
             if target.hasPrefix("只读查询 /") {
                 let dir = String(target.dropFirst("只读查询 ".count))
                 let allowedPrefixes = ["/Users/", "/private/tmp/", "/opt/homebrew", "/usr/local"]
                 guard dir.count > 1, !dir.split(separator: "/").contains(".."),
                       allowedPrefixes.contains(where: { dir == $0 || dir.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }),
-                      let cmd = args["command"] as? String, !cmd.isEmpty,
-                      !cmd.contains("\n"), !cmd.contains("\r") else { return false }
+                      let cmd, !cmd.isEmpty, !cmd.contains("\n"), !cmd.contains("\r") else { return .invalid }
                 let sensitive = #"(?:^|/)(?:Library|keychains?|credentials?|secrets?|tokens?|passwords?|id_rsa|id_ed25519|auth\.json|\.env|\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc)(?:[./]|$)"#
-                return dir.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) == nil
+                return dir.range(of: sensitive, options: [.regularExpression, .caseInsensitive]) == nil ? .scoped : .invalid
             }
-            return false
         }
-        guard ["grep","find"].contains(tool),
-              target.range(of: #"/\.agents/skills/[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil,
-              target.hasPrefix("/"), let path = args["path"] as? String else { return false }
-        let expanded = (path as NSString).expandingTildeInPath
-        guard expanded == target || expanded.hasPrefix(target + "/"),
-              !expanded.split(separator: "/").contains("..") else { return false }
-        if let limit = args["limit"] { return (1...1000).contains(limit as? Int ?? 0) }
-        return true
+        if ["grep","find"].contains(tool) {
+            guard target.range(of: #"/\.agents/skills/[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil,
+                  target.hasPrefix("/"), let args, let path = args["path"] as? String else { return .invalid }
+            let expanded = (path as NSString).expandingTildeInPath
+            guard expanded == target || expanded.hasPrefix(target + "/"),
+                  !expanded.split(separator: "/").contains("..") else { return .invalid }
+            if let limit = args["limit"], !(1...1000).contains(limit as? Int ?? 0) { return .invalid }
+            return .scoped
+        }
+
+        // Only an unknown, well-formed scope can fall back. Reject incomplete
+        // or unsafe displays instead of treating a malformed known rule as new.
+        guard !operation.hasPrefix("{") || args?.isEmpty == false,
+              [risk, operation].allSatisfy({ !($0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                  $0.contains("[已隐藏]") || $0.contains("[私钥已隐藏]")) && visibleText($0) == $0 })
+        else { return .invalid }
+        return .once
     }
 
     static func makeRequest(_ data: Data, client: ApprovalSession.Client, now: Date = Date()) -> PendingApproval? {
@@ -667,6 +793,7 @@ final class PermissionBridge: @unchecked Sendable {
                                                          options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: details, encoding: .utf8) else { return nil }
         let session: ApprovalSession
+        var rawSuggestions = (input["permission_suggestions"] as? [Any]).flatMap { $0.isEmpty ? nil : $0 }
         if client == .opencode {
             // Only the TUI process that launched this helper can receive its decision.
             guard sid.hasPrefix("ses_"), (arguments["requestID"] as? String)?.hasPrefix("per_") == true,
@@ -676,14 +803,17 @@ final class PermissionBridge: @unchecked Sendable {
         } else if client == .pi {
             guard sid.utf8.count <= 256, sid.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }),
                   let risk = arguments["risk"] as? String, !risk.isEmpty,
-                  let operation = arguments["operation"] as? String, !operation.isEmpty,
-                  piSuggestion(input["permission_suggestions"], tool: tool, operation: operation) else { return nil }
+                  let operation = arguments["operation"] as? String, !operation.isEmpty else { return nil }
+            switch piSuggestion(input["permission_suggestions"], tool: tool, risk: risk, operation: operation) {
+            case .invalid: return nil
+            case .once: rawSuggestions = nil
+            case .scoped: break
+            }
             // Match the runtime file published by this exact Pi process.
             session = .pi(sid, pid: getppid())
         } else {
             session = ApprovalSession(client: client, id: sid)
         }
-        let rawSuggestions = (input["permission_suggestions"] as? [Any]).flatMap { $0.isEmpty ? nil : $0 }
         let suggestionsData = rawSuggestions.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
         let summary = rawSuggestions.flatMap { summarizeSuggestions($0) }
         return PendingApproval(id: UUID(), session: session,

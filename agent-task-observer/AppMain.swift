@@ -518,6 +518,59 @@ enum SleepSchedule {
     }
 }
 
+// The review is a sibling window, never a sheet or child of the approval panel.
+@MainActor
+final class WorkReviewWindow: NSObject, NSWindowDelegate {
+    private(set) var window: NSWindow?
+
+    static func activity(_ tasks: [AgentTaskItem]) -> [String: String] {
+        var byKey = [String: [AgentTaskItem]]()
+        for task in tasks where task.approvalSession != nil || task.terminalTargetId != nil {
+            guard let key = SessionPinning.key(for: task) else { continue }
+            byKey[key, default: []].append(task)
+        }
+        return byKey.compactMapValues { instances in
+            if instances.contains(where: { !$0.approvals.isEmpty }) { return "待审批" }
+            guard instances.count == 1, let task = instances.first else { return nil }
+            return task.state == .done ? "空闲" : task.state.rawValue
+        }
+    }
+
+    func show(model: ObserverModel, showPanel: @escaping () -> Void) {
+        if window == nil {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 740),
+                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                               backing: .buffered, defer: false)
+            win.title = "工作回顾"
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            win.level = .normal
+            // Zoom in the same Space so the observer can always be brought forward.
+            win.collectionBehavior = [.fullScreenNone]
+            let host = NSHostingView(rootView: WorkReviewView(model: model, showPanel: showPanel))
+            host.sizingOptions = []
+            win.contentView = host
+            win.contentMinSize = NSSize(width: 820, height: 500)
+            if let screen = win.screen ?? NSScreen.main {
+                let area = screen.visibleFrame
+                win.setFrame(NSRect(origin: area.origin, size: NSSize(width: min(1160, area.width),
+                                                                      height: min(760, area.height))), display: false)
+            }
+            win.center()
+            win.setFrameAutosaveName("AgentTaskObserver.WorkReview")
+            window = win
+        }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.contentView = nil
+        window = nil
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = ObserverModel()
@@ -531,6 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let styleKey = "AgentTaskObserver.windowStyle"
     private var sleepAssertion: NSObjectProtocol?
     private var sleepScheduleTimer: Timer?
+    private let reviewWindow = WorkReviewWindow()
     private var pairingQRWindow: NSPanel?
     private var pairingQRCode: String?
     private var pairingQRURL: String?
@@ -792,6 +846,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onShowPairingQR: { [weak self] in
                 self?.showPairingQRCodeDialog()
+            },
+            onShowReview: { [weak self] in
+                guard let self else { return }
+                self.reviewWindow.show(model: self.model) { [weak self] in
+                    guard let self else { return }
+                    if self.model.isDocked { self.expandFromEdge() }
+                    if self.model.hasPendingApprovals && self.model.hasActiveFilter {
+                        let visible = Set(self.model.filteredTasks.map(\.id))
+                        if self.model.pendingApprovals.contains(where: { !visible.contains($0.task.id) }) {
+                            self.model.clearAllFilters()
+                        }
+                    }
+                    self.panel.orderFrontRegardless()
+                }
             },
             webModeProvider: { WebServer.live.mode },
             onSelectWebMode: { mode in WebServer.live.setMode(mode) },

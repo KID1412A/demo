@@ -278,7 +278,23 @@
   }
   .empty { text-align: center; color: var(--muted); padding: 36px 0; font-size: 13px; }
   #sessions {margin-bottom:12px; border:1px solid var(--border);border-radius:14px;background:var(--surface)}
-  #sessions summary {cursor:pointer;font-weight:600;padding:13px 14px;min-height:44px}
+  .session-tools {position:relative}
+  #sessions summary {cursor:pointer;font-weight:600;padding:14px 124px 14px 14px;min-height:54px}
+  #newSessionBtn {position:absolute;top:5px;right:6px;min-height:44px;color:var(--cyan);background:var(--surface-2)}
+  #newSession {color:var(--text);width:min(420px,calc(100% - 24px));margin:auto auto calc(12px + env(safe-area-inset-bottom));
+    max-height:calc(100dvh - 32px - env(safe-area-inset-bottom));overflow:auto;overscroll-behavior:contain}
+  #newSession:not([open]) {display:none}
+  #newSession::backdrop {background:rgba(0,0,0,.58)}
+  #newSession label {display:grid;gap:5px;font-size:13px;font-weight:600}
+  #newSession :is(input,select,textarea) {background:var(--bg);color:var(--text);color-scheme:dark;
+    font:inherit;font-size:16px;font-weight:400;width:100%;min-width:0;min-height:44px;
+    border:1px solid var(--border);border-radius:9px;padding:9px}
+  #newSession textarea {resize:vertical;line-height:1.45}
+  #newSession .btn {min-height:44px}
+  #newSession .launch-actions {display:grid;grid-template-columns:1fr 2fr;gap:8px}
+  #newSession.confirming .launch-actions {display:flex;flex-direction:column-reverse}
+  #newStatus {font-size:13px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+  #newStatus.error {color:var(--fail)}
   .session-filters {display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0 12px}
   .session-filters input,.session-filters select {background:var(--bg);color:var(--text);font-size:16px;
     border:1px solid var(--border);border-radius:8px;min-height:44px;min-width:0;padding:6px 9px;color-scheme:dark}
@@ -450,6 +466,8 @@
       <span id="approvalStickyText">⚠️ 有待审批请求</span>
       <button id="approvalJumpBtn" class="btn warn" style="min-height:30px;padding:0 12px;font-size:12px" type="button">去处理</button>
     </div>
+    <div class="session-tools">
+    <button id="newSessionBtn" class="icon-btn" type="button" aria-haspopup="dialog">＋ 新建会话</button>
     <details id="sessions">
       <summary>全部历史会话</summary>
       <div class="session-filters">
@@ -465,11 +483,34 @@
         <button class="icon-btn" id="sessionReload" type="button">刷新列表</button></div>
       <div id="sessionResults"></div>
     </details>
+    </div>
     <div id="quotas" class="quotas"></div>
     <div id="filters" class="filters"></div>
     <div id="cards" class="cards"></div>
   </main>
 </div>
+
+<dialog id="newSession" class="pin-sheet" aria-labelledby="newTitle">
+  <div id="newTitle" class="pin-sheet-title">在 Mac 上新建会话</div>
+  <label>Agent
+    <select id="newKind">
+      <option value="claude">Claude</option><option value="codex">Codex</option>
+      <option value="pi" selected>Pi</option><option value="opencode">OpenCode</option>
+    </select>
+  </label>
+  <label>Mac 工作目录
+    <select id="newRecent" aria-label="最近使用的目录"><option value="">最近使用的目录</option></select>
+    <input id="newCwd" value="~" aria-label="工作目录路径" placeholder="~ 或 Mac 上的完整路径" autocapitalize="none" spellcheck="false">
+  </label>
+  <label><span id="newPromptLabel">首条消息（选填）</span>
+    <textarea id="newPrompt" rows="3" placeholder="创建时发送给 Agent"></textarea>
+  </label>
+  <div id="newStatus" role="status" aria-live="polite"></div>
+  <div class="launch-actions">
+    <button id="newCancel" type="button" class="btn">取消</button>
+    <button id="newSubmit" type="button" class="btn primary">创建会话</button>
+  </div>
+</dialog>
 
 <div id="pinBackdrop" class="pin-backdrop" hidden>
   <section id="pinSheet" class="pin-sheet" role="dialog" aria-modal="true" aria-labelledby="pinSheetTitle">
@@ -781,6 +822,7 @@ async function api(path, opts = {}) {
 }
 
 function showAuth(msg = '') {
+  if ($('newSession').open) closeNewSession();
   $('sessions').open = false;
   sessionRequest++;
   sessionIndex = [];
@@ -849,7 +891,7 @@ async function fetchSnapshot(forceRender = false, allowReloadOnUpdate = false) {
           historyOpen: historyState.open,
           replyOpen: !!openReplyId,
           hasDrafts,
-          busy: busySend.size > 0 || busyApprove.size > 0,
+          busy: busySend.size > 0 || busyApprove.size > 0 || $('newSession').open,
           pinSheetOpen: $('pinBackdrop')?.classList.contains('show') === true,
           modelSheetOpen: $('modelBackdrop')?.classList.contains('show') === true,
           sleepPanelOpen: $('sleepPanel')?.classList.contains('show') === true,
@@ -872,6 +914,7 @@ async function fetchSnapshot(forceRender = false, allowReloadOnUpdate = false) {
       $('offlineBanner').classList.remove('show');
     }
     showApp();
+    checkNewSession(fresh);
     if (!historyState.open && (forceRender || !isTyping())) render();
   } catch (e) {
     if (e.message !== 'unauthorized') {
@@ -1295,6 +1338,113 @@ function render() {
     }
   }
 }
+
+// The Mac returns the new iTerm terminal ID before its agent has registered.
+function launchedTask(fresh, pending) {
+  if (!pending?.targetId || fresh.nativeStale) return null;
+  const matches = (fresh.tasks || []).filter(t => t.terminalApp === 'iTerm2' &&
+    t.terminalTargetId === pending.targetId && t.agentKind === pending.agentKind && t.id && t.sessionId);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+let newRequest = null;
+let launchTimer = null;
+function newStage(stage, message = '') {
+  const editing = stage === 'edit';
+  const confirm = stage === 'confirm';
+  const waiting = stage === 'waiting';
+  const submit = $('newSubmit');
+  $('newSession').classList.toggle('confirming', confirm);
+  for (const id of ['newKind','newRecent','newCwd','newPrompt']) $(id).disabled = !editing;
+  $('newStatus').textContent = message;
+  $('newStatus').classList.toggle('error', !!message && (editing || stage === 'unknown'));
+  $('newCancel').textContent = confirm ? '终止' : waiting || stage === 'unknown' ? '关闭' : '取消';
+  $('newCancel').disabled = stage === 'sending';
+  submit.disabled = !editing && !confirm;
+  submit.textContent = confirm ? '启动 iTerm2 并新建窗口' : editing ? '创建会话' :
+    stage === 'unknown' ? '请先检查 Mac' : '正在创建…';
+  submit.onclick = () => submitNewSession(confirm);
+}
+
+function closeNewSession() {
+  clearTimeout(launchTimer);
+  newRequest = null;
+  $('newSession').close();
+  $('newSessionBtn').focus();
+}
+
+function checkNewSession(fresh) {
+  const task = launchedTask(fresh, newRequest);
+  if (!task || !$('newSession').open) return;
+  closeNewSession();
+  openHistory(task);
+}
+
+async function submitNewSession(confirm) {
+  if ($('newSubmit').disabled || !$('newSession').open) return;
+  if (!confirm) {
+    const agentKind = $('newKind').value;
+    const prompt = $('newPrompt').value.trim();
+    if (!prompt && agentKind === 'opencode') {
+      newStage('edit', '请填写首条消息，以便 OpenCode 建立会话。');
+      $('newPrompt').focus();
+      return;
+    }
+    // randomUUID is unavailable on a plain HTTP LAN connection.
+    const hex = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+    const requestID = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
+    newRequest = {agentKind, prompt, requestID, cwd: $('newCwd').value.trim() || '~'};
+  }
+  const request = newRequest;
+  if (!request) return;
+  newStage('sending', confirm ? '正在启动 iTerm2…' : '正在连接 Mac…');
+  try {
+    const result = await api('/api/session/new', {method:'POST', timeoutMs:25000,
+      body:JSON.stringify({...request, launchITerm:confirm})});
+    if (newRequest !== request) return;
+    if (result.needsConfirmation && !confirm) {
+      newStage('confirm', 'Mac 上的 iTerm2 未运行。是否启动它并在新窗口中创建会话？');
+      $('newCancel').focus();
+      return;
+    }
+    if (result.unknown) return newStage('unknown', result.error);
+    if (!result.ok || !result.targetId) return newStage('edit', result.error || '创建失败，请检查 Mac。');
+    request.targetId = result.targetId;
+    newStage('waiting', '已打开终端，正在等待 Agent 接入。关闭后可在列表查看。');
+    launchTimer = setTimeout(() => {
+      if (newRequest !== request) return;
+      newRequest = null;
+      newStage('unknown', '终端已创建，但尚未识别会话。请检查 Mac 上的登录、目录信任提示或启动错误，勿重复创建。');
+    }, 45000);
+    fetchSnapshot(true);
+  } catch {
+    if (newRequest === request) newStage('unknown', '未收到 Mac 的确认。请先检查会话列表，避免重复发送。');
+  }
+}
+
+$('newKind').onchange = () => {
+  $('newPromptLabel').textContent = $('newKind').value === 'opencode' ? '首条消息（必填）' : '首条消息（选填）';
+};
+$('newRecent').onchange = () => {
+  if ($('newRecent').value) $('newCwd').value = $('newRecent').value;
+  $('newRecent').value = '';
+};
+$('newCancel').onclick = closeNewSession;
+$('newSession').oncancel = e => {
+  e.preventDefault();
+  if (!$('newCancel').disabled) closeNewSession();
+};
+$('newSessionBtn').onclick = async () => {
+  $('newPrompt').value = '';
+  $('newRecent').replaceChildren(new Option('最近使用的目录', ''));
+  newStage('edit');
+  $('newSession').showModal();
+  if (!sessionIndex.length) await reloadSessions();
+  if (!$('newSession').open) return;
+  const paths = new Set(sessionIndex.map(s => s.project).filter(p => p?.startsWith('/') || p?.startsWith('~/')));
+  $('newRecent').replaceChildren(new Option(paths.size ? '最近使用的目录' : '暂无最近目录，可手动输入', ''),
+    ...Array.from(paths).slice(0, 20).map(p => new Option(p,p)));
+};
 
 let sessionIndex = [];
 let sessionRequest = 0;
