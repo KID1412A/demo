@@ -275,6 +275,9 @@ class ApprovalMonitorService : Service() {
 
     private fun pollOnce() {
         val result = SnapshotRepository.snapshot(this)
+        if (!result.requestSucceeded && ConfigStore.activeMode(this) == AccessMode.PRIVATE) {
+            MacReconnect.request(applicationContext)
+        }
         val body = result.body
         if (body == null) {
             updateForegroundState(FgState(connected = false, offlineMsg = "未连接 Mac · 等待重连…"))

@@ -1,9 +1,12 @@
 // Dedicated isolated test delegate. Not part of the release build.
 import AppKit
 import Foundation
+import Network
 
 @MainActor final class FixturePanel: NSObject, NSApplicationDelegate {
     let model = ObserverModel()
+    private let server = WebServer(inMemoryMode: .localOnly)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         let mode = Bundle.main.object(forInfoDictionaryKey: "FixtureMode") as? String
@@ -23,16 +26,33 @@ import Foundation
         }
         let port = UInt16(ProcessInfo.processInfo.environment["ATO_PORT"]!)!
         precondition(port > 20000 && port != WebServer.defaultPort)
-        UserDefaults.standard.set(WebAccessMode.localOnly.rawValue, forKey:"AgentTaskObserver.webAccessMode")
-        precondition(WebServer.live.mode == .localOnly)
-        WebServer.live.start(model:model, port:port)
-        try? WebServer.live.accessURL(for: .localOnly).write(
+        precondition(server.mode == .localOnly)
+        server.start(model: model, port: port)
+        try? server.accessURL().write(
             to: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("pair-url"),
             atomically: true, encoding: .utf8)
     }
 }
 
 @main @MainActor struct Fixture {
+    private static func checkPrivateDiscovery() throws {
+        // Public fixture shared with PrivateMacTest.kt, not a real pairing credential.
+        let key = "observer-link-unit-fixture"
+        let nonce = String(repeating: "01", count: 16)
+        let ips = ["192.0.2.7", "11.3.0.2"]
+        let record = try PrivateMacDiscovery.advertisement(addresses: ips, port: 17865, secret: key)
+        let fields = NetService.dictionary(fromTXTRecord: record)
+        precondition(fields.count == 1 && fields["v1"] != nil)
+        precondition(ips.allSatisfy { record.range(of: Data($0.utf8)) == nil })
+        let address = NWEndpoint.hostPort(host: .ipv4(IPv4Address(ips[0])!), port: 17865)
+        let mapped = NWEndpoint.hostPort(host: .ipv6(IPv6Address("::ffff:192.0.2.7")!), port: 17865)
+        let proof = PrivateMacDiscovery.proof(nonce: nonce, endpoint: address, secret: key)
+        precondition(proof == "8mAcJ269RfXex1vubzuUoa5oDM4AR5xsL5495m3kzIU=")
+        precondition(PrivateMacDiscovery.proof(nonce: nonce, endpoint: mapped, secret: key) == proof)
+        precondition(PrivateMacDiscovery.proof(nonce: "invalid", endpoint: address, secret: key) == nil)
+        print("PASS private discovery record and Android identity proof")
+    }
+
     // Exercise the real listener using only the disposable HOME and loopback sockets.
     private static func checkListenerRecovery() {
         func endpoint(_ port: UInt16) -> sockaddr_in {
@@ -77,9 +97,9 @@ import Foundation
         }
 
         let model = ObserverModel()
-        let server = WebServer.live
-        UserDefaults.standard.set(WebAccessMode.localOnly.rawValue, forKey: "AgentTaskObserver.webAccessMode")
-        precondition(server.mode == .localOnly)
+        let server = WebServer(inMemoryMode: .localOnly)
+        let independent = WebServer(inMemoryMode: .privateLAN)
+        precondition(server.mode == .localOnly && independent.mode == .privateLAN)
         let (blocker, first) = reservePort()
         server.start(model: model, port: first)
         Thread.sleep(forTimeInterval: 0.6)
@@ -87,7 +107,9 @@ import Foundation
         waitForListener(first)
         for _ in 0..<20 {
             server.setMode(.localOnly)
+            precondition(server.mode == .localOnly)
             server.setMode(.publicTunnel)
+            precondition(server.mode == .publicTunnel && independent.mode == .privateLAN)
             precondition(reachable(first), "Reselecting loopback interrupted the listener")
         }
         let (other, last) = reservePort()
@@ -95,7 +117,9 @@ import Foundation
         for port in [last, first, last] { server.start(model: model, port: port) }
         waitForListener(last)
         Thread.sleep(forTimeInterval: 0.4)
-        precondition(!reachable(first) && reachable(last), "Stale listener after rapid changes")
+        withExtendedLifetime(server) {
+            precondition(!reachable(first) && reachable(last), "Stale listener after rapid changes")
+        }
         print("PASS listener recovers after bind failure, reuses loopback and honors final binding")
     }
 
@@ -106,6 +130,7 @@ import Foundation
                      base.deletingLastPathComponent() == URL(fileURLWithPath:"/tmp", isDirectory:true).resolvingSymlinksInPath())
         if CommandLine.arguments.count > 1 {
             if CommandLine.arguments[1] == "--check-listener" {
+                try! checkPrivateDiscovery()
                 checkListenerRecovery()
                 return
             }

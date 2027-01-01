@@ -3,6 +3,26 @@
 set -euo pipefail
 umask 077
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
+
+# Check the real preference outside the lab, even on failure. Never restore over a user edit.
+read_web_mode() {
+    /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation");
+        const prefs = $.NSUserDefaults.alloc.initWithSuiteName("com.local.AgentTaskObserver");
+        JSON.stringify(ObjC.unwrap(prefs.stringForKey("AgentTaskObserver.webAccessMode")) || null)'
+}
+mode_before=$(read_web_mode)
+check_web_mode() {
+    local after
+    after=$(read_web_mode) || exit 1
+    if [[ "$after" != "$mode_before" ]]; then
+        echo 'FAIL AgentTaskObserver web access mode changed during deployment tests' >&2
+        exit 1
+    fi
+    echo 'PASS installed web access mode unchanged'
+}
+trap check_web_mode EXIT
+
+(
 export ATO_LAB=$(mktemp -d /private/tmp/ato-safe.XXXXXXXX)
 [[ "$ATO_LAB" == /private/tmp/ato-safe.???????? ]] || exit 2
 printf 'Test root: %s\n' "$ATO_LAB"
@@ -38,7 +58,7 @@ assert p.count('@main\nstruct AgentTaskObserverEntry')==1
 Path('../Entry.swift').write_text(p.replace('@main\nstruct AgentTaskObserverEntry','struct AgentTaskObserverEntry'))
 PY
 swiftc -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
-  ../Entry.swift Tests/DeployFixture.swift DataCollector.swift CodexRecovery.swift PanelUI.swift PermissionBridge.swift WebServer.swift PinnedSessionsStore.swift WorkReview.swift ReviewHistory.swift ReviewModels.swift -o ../Fixture
+  ../Entry.swift Tests/DeployFixture.swift DataCollector.swift CodexRecovery.swift PanelUI.swift GitWorkspace.swift TaskCenter.swift WorkspaceDetail.swift PermissionBridge.swift WebServer.swift PinnedSessionsStore.swift WorkReview.swift ReviewHistory.swift ReviewModels.swift -o ../Fixture
 swiftc -parse-as-library DataCollector.swift CodexRecovery.swift PermissionBridge.swift PinnedSessionsStore.swift Tests/CollectorTests.swift -lsqlite3 -o ../tests
 ../tests
 node --test Tests/web-history.test.mjs Tests/web-pinning.test.mjs Tests/web-pairing.test.mjs Tests/web-model.test.mjs Tests/web-new-session.test.mjs
@@ -56,3 +76,4 @@ assert str(root) not in subprocess.check_output(['ps','-ww','-axo','comm='],text
 shutil.rmtree(root)
 print('PASS isolated fixture cleanup')
 PY
+)

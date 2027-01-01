@@ -50,6 +50,24 @@ class MainActivity : Activity() {
     private lateinit var emptyView: LinearLayout
     private lateinit var emptyTitle: TextView
     private lateinit var emptyHint: TextView
+    private lateinit var findMac: Button
+    private lateinit var enterIp: Button
+    private lateinit var scanNowBtn: Button
+    private lateinit var configNowBtn: Button
+    @Volatile private var dashboard: ModeEndpoint? = null
+    private val reconnectResult: (ModeEndpoint?, String) -> Unit = { endpoint, error ->
+        if (endpoint != null) {
+            loadDashboard(endpoint)
+            syncMonitorService()
+        } else {
+            showEmpty("无法连接到 Mac", error)
+        }
+    }
+    private val retryPrivate = Runnable {
+        if (emptyView.visibility == View.VISIBLE && ConfigStore.activeMode(this) == AccessMode.PRIVATE) {
+            MacReconnect.request(this)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,16 +145,30 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(18))
         }
-        val scanNowBtn = Button(this).apply {
+        findMac = Button(this).apply {
+            text = "重新查找 Mac"
+            background = pillBg("#5ce1e6", "#5ce1e6")
+            setTextColor(Color.parseColor("#081418"))
+            minHeight = dp(48)
+            setOnClickListener { searchPrivate() }
+        }
+        enterIp = Button(this).apply {
+            text = "手动输入 IP"
+            minHeight = dp(48)
+            setOnClickListener { promptForIp() }
+        }
+        scanNowBtn = Button(this).apply {
             text = "扫码配对（推荐）"
             setOnClickListener { startQrScan() }
         }
-        val configNowBtn = Button(this).apply {
+        configNowBtn = Button(this).apply {
             text = "手动配置地址与令牌"
             setOnClickListener { showSettingsDialog() }
         }
         emptyView.addView(emptyTitle)
         emptyView.addView(emptyHint)
+        emptyView.addView(findMac, LinearLayout.LayoutParams(dp(236), dp(48)))
+        emptyView.addView(enterIp, LinearLayout.LayoutParams(dp(236), dp(48)).apply { topMargin = dp(10) })
         emptyView.addView(scanNowBtn)
         emptyView.addView(configNowBtn)
         root.addView(emptyView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -150,10 +182,15 @@ class MainActivity : Activity() {
             addJavascriptInterface(DashboardBridge(), "AndroidDashboard")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val url = request?.url ?: return true
+                    return !url.toString().startsWith(dashboard?.webUrl() ?: return true)
+                }
+
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     if (request?.method == "GET" && request.url?.path == "/api/snapshot") {
-                        val result = SnapshotRepository.snapshot(applicationContext)
-                        val body = result.body
+                        val result = dashboardSnapshot()
+                        val body = result?.body
                         return if (body != null) {
                             jsonResponse(200, "OK", body)
                         } else {
@@ -165,11 +202,19 @@ class MainActivity : Activity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    view?.let { installNativeDashboardBridge(it) }
+                    if (url != null && url == dashboard?.webUrl()) {
+                        view?.clearHistory()
+                        view?.let { installNativeDashboardBridge(it) }
+                    }
                 }
 
                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                    if (request?.isForMainFrame == true) {
+                    if (request?.isForMainFrame == true && request.url.toString() == dashboard?.webUrl()) {
+                        if (ConfigStore.activeMode(this@MainActivity) == AccessMode.PRIVATE) {
+                            showEmpty("连接已断开", "正在尝试重新连接，也可以手动输入 IP。")
+                            MacReconnect.request(this@MainActivity)
+                            return
+                        }
                         showEmpty(
                             "无法连接到 Mac 看板",
                             "当前模式：${ConfigStore.activeMode(this@MainActivity).label}\n请检查 Wi-Fi / 公司 VPN 或在右上角「配置」中更新地址。"
@@ -181,6 +226,7 @@ class MainActivity : Activity() {
         root.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
 
+        MacReconnect.listener = reconnectResult
         requestNotificationPermissionIfNeeded()
         applyBootstrapIntent(intent)
         refreshModeUIAndLoad()
@@ -194,6 +240,14 @@ class MainActivity : Activity() {
         ApprovalMonitorService.setAppInForeground(true)
         updateOverlayButtonUI()
         syncMonitorService()
+    }
+
+    override fun onDestroy() {
+        if (MacReconnect.listener === reconnectResult) MacReconnect.listener = null
+        emptyView.removeCallbacks(retryPrivate)
+        dashboard = null
+        webView.destroy()
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -243,6 +297,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshModeUIAndLoad() {
+        MacReconnect.cancel()
         val mode = ConfigStore.activeMode(this)
         styleTab(privateBtn, mode == AccessMode.PRIVATE)
         styleTab(publicBtn, mode == AccessMode.PUBLIC)
@@ -258,16 +313,77 @@ class MainActivity : Activity() {
             showEmpty("${mode.label}模式尚未配置", hint)
             return
         }
+        if (mode == AccessMode.PRIVATE) searchPrivate() else loadDashboard(ep)
+    }
+
+    private fun loadDashboard(ep: ModeEndpoint) {
+        emptyView.removeCallbacks(retryPrivate)
+        dashboard = ep
         emptyView.visibility = View.GONE
         webView.visibility = View.VISIBLE
         webView.loadUrl(ep.webUrl())
     }
 
     private fun showEmpty(title: String, hint: String) {
+        emptyView.removeCallbacks(retryPrivate)
+        if (dashboard != null) {
+            dashboard = null
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+        }
+        val paired = ConfigStore.activeMode(this) == AccessMode.PRIVATE && ConfigStore.endpoint(this).isConfigured
+        findMac.visibility = if (paired) View.VISIBLE else View.GONE
+        findMac.isEnabled = true
+        enterIp.visibility = findMac.visibility
+        scanNowBtn.visibility = if (paired) View.GONE else View.VISIBLE
+        configNowBtn.visibility = scanNowBtn.visibility
         emptyTitle.text = title
         emptyHint.text = hint
         webView.visibility = View.GONE
         emptyView.visibility = View.VISIBLE
+        if (paired) emptyView.postDelayed(retryPrivate, 31000)
+    }
+
+    private fun searchPrivate(address: String? = null) {
+        val target = address ?: ConfigStore.endpoint(this).baseUrl
+        showEmpty(if (address == null) "正在查找已配对的 Mac…" else "正在验证 Mac…", target)
+        findMac.isEnabled = false
+        MacReconnect.request(this, manual = address, explicit = true)
+    }
+
+    private fun promptForIp() {
+        val input = EditText(this).apply {
+            hint = "例如 192.0.2.10"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+        }
+        val box = LinearLayout(this).apply {
+            setPadding(dp(20), dp(4), dp(20), 0)
+            addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("输入 Mac 的 IP 地址")
+            .setMessage("可使用 Wi-Fi 或 VPN 地址，默认端口 17865。验证成功后才会替换原地址。")
+            .setView(box).setNegativeButton("取消", null).setPositiveButton("验证并连接", null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val address = PrivateMac.address(input.text.toString())
+            if (address == null) {
+                input.error = "请输入有效的 IPv4 地址，可选填端口"
+                return@setOnClickListener
+            }
+            dialog.dismiss()
+            if (ConfigStore.activeMode(this) == AccessMode.PRIVATE) searchPrivate(address)
+        }
+    }
+
+    private fun dashboardSnapshot(): SnapshotRepository.Result? {
+        val shown = dashboard ?: return null
+        if (shown != ConfigStore.endpoint(applicationContext)) return null
+        val result = SnapshotRepository.snapshot(applicationContext)
+        if (!result.requestSucceeded && ConfigStore.activeMode(applicationContext) == AccessMode.PRIVATE) {
+            MacReconnect.request(applicationContext)
+        }
+        return result.takeIf { dashboard == shown }
     }
 
     private fun styleTab(tv: TextView, active: Boolean) {
@@ -361,7 +477,17 @@ class MainActivity : Activity() {
                         return@setPositiveButton
                     }
                 }
-                saveEndpointAndReload(mode, u, t, notifyEnabled)
+                if (mode == AccessMode.PRIVATE && current.isConfigured && t == current.token) {
+                    val address = PrivateMac.address(u)
+                    if (address == null) {
+                        Toast.makeText(this, "请输入有效的 Mac IP 地址", Toast.LENGTH_SHORT).show()
+                    } else {
+                        ConfigStore.setNotifyEnabled(this, notifyEnabled)
+                        searchPrivate(address)
+                    }
+                } else {
+                    saveEndpointAndReload(mode, u, t, notifyEnabled)
+                }
             }
             .setNeutralButton("轮换令牌") { _, _ ->
                 val u = urlInput.text.toString().trim()
@@ -443,7 +569,10 @@ class MainActivity : Activity() {
             .setMessage("将向 Mac 请求生成新令牌并自动保存到「${mode.label}」。确认生效后旧令牌立即失效。")
             .setPositiveButton("确认轮换") { _, _ ->
                 Thread {
-                    val result = runCatching { ConfigStore.rotateToken(baseUrl, currentToken) }
+                    val result = runCatching {
+                        if (mode == AccessMode.PRIVATE) PrivateMac.verify(baseUrl, currentToken)
+                        ConfigStore.rotateToken(baseUrl, currentToken)
+                    }
                     val pair = result.getOrNull()
                     if (pair == null) {
                         runOnUiThread {
@@ -846,10 +975,10 @@ class MainActivity : Activity() {
 
     private inner class DashboardBridge {
         @JavascriptInterface
-        fun getToken(): String = ConfigStore.endpoint(applicationContext).token
+        fun getToken(): String = dashboard?.token.orEmpty()
 
         @JavascriptInterface
-        fun getSnapshot(): String? = SnapshotRepository.snapshot(applicationContext).body
+        fun getSnapshot(): String? = dashboardSnapshot()?.body
 
         @JavascriptInterface
         fun onApprovalSubmitted() {

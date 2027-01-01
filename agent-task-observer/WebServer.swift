@@ -1,7 +1,9 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import Network
+import os
 import OSLog
 import Security
 
@@ -19,6 +21,38 @@ enum WebAccessMode: String, CaseIterable {
     }
 }
 
+// The TXT record is only a hint. A fresh, endpoint-bound proof is still required before reuse.
+enum PrivateMacDiscovery {
+    static let serviceType = "_ato-mac._tcp"
+
+    private static func mac(_ message: String, _ secret: String) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(secret.utf8))))
+    }
+
+    static func advertisement(addresses: [String], port: UInt16, secret: String) throws -> Data {
+        let key = SymmetricKey(data: mac("ato-discovery-v1", secret))
+        let payload = "\(port)|" + addresses.prefix(8).joined(separator: ",")
+        let box = try AES.GCM.seal(Data(payload.utf8), using: key)
+        guard let sealed = box.combined else { throw CryptoKitError.incorrectParameterSize }
+        return NetService.data(fromTXTRecord: ["v1": sealed.base64EncodedData()])
+    }
+
+    static func proof(nonce: String, endpoint: NWEndpoint?, secret: String) -> String? {
+        guard nonce.utf8.count == 32, nonce.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              case let .hostPort(host, port) = endpoint else { return nil }
+        let ip: IPv4Address
+        switch host {
+        case .ipv4(let address): ip = address
+        case .ipv6(let address):
+            guard let mapped = address.asIPv4 else { return nil }
+            ip = mapped
+        default: return nil
+        }
+        let address = ip.rawValue.map { String($0) }.joined(separator: ".")
+        return mac("ato-proof-v1|\(nonce)|\(address):\(port.rawValue)", secret).base64EncodedString()
+    }
+}
+
 final class WebServer: @unchecked Sendable {
     static let live = WebServer()
     static let defaultPort: UInt16 = 17865
@@ -33,6 +67,8 @@ final class WebServer: @unchecked Sendable {
     }
     private var requestedBinding: Binding?
     private var listener: NWListener?
+    private var discoveryTimer: DispatchSourceTimer?
+    private var advertisedAddresses: [String] = []
     private var pendingRetry: DispatchWorkItem?
     private var retryDelay: TimeInterval = 0.25
     private weak var model: ObserverModel?
@@ -49,7 +85,11 @@ final class WebServer: @unchecked Sendable {
     private var previousTokenDeadline: Date?
     private static let remoteRotateGrace: TimeInterval = 30
 
+    // A temporary HOME does not isolate UserDefaults for apps with the same bundle ID.
+    private let inMemoryMode: OSAllocatedUnfairLock<WebAccessMode>?
+
     var mode: WebAccessMode {
+        if let inMemoryMode { return inMemoryMode.withLock { $0 } }
         let raw = UserDefaults.standard.string(forKey: Self.modeKey) ?? WebAccessMode.privateLAN.rawValue
         return WebAccessMode(rawValue: raw) ?? .privateLAN
     }
@@ -59,7 +99,11 @@ final class WebServer: @unchecked Sendable {
         set { UserDefaults.standard.set(newValue.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")), forKey: Self.publicHostKey) }
     }
 
-    private init() {}
+    private init() { inMemoryMode = nil }
+
+    init(inMemoryMode initialMode: WebAccessMode) {
+        inMemoryMode = OSAllocatedUnfairLock(initialState: initialMode)
+    }
 
     func start(model: ObserverModel, port: UInt16 = WebServer.defaultPort) {
         self.model = model
@@ -74,7 +118,11 @@ final class WebServer: @unchecked Sendable {
     }
 
     func setMode(_ newMode: WebAccessMode) {
-        UserDefaults.standard.set(newMode.rawValue, forKey: Self.modeKey)
+        if let inMemoryMode {
+            inMemoryMode.withLock { $0 = newMode }
+        } else {
+            UserDefaults.standard.set(newMode.rawValue, forKey: Self.modeKey)
+        }
         restartListener(for: newMode)
     }
 
@@ -92,6 +140,7 @@ final class WebServer: @unchecked Sendable {
         }
         self.token = fresh
         tokenLock.unlock()
+        queue.async { [weak self] in self?.refreshAdvertisement(force: true) }
         return fresh
     }
 
@@ -100,6 +149,7 @@ final class WebServer: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             if self.requestedBinding == binding, self.listener != nil { return }
+            self.stopAdvertising()
             self.requestedBinding = binding
             self.pendingRetry?.cancel()
             self.pendingRetry = nil
@@ -136,10 +186,13 @@ final class WebServer: @unchecked Sendable {
                 switch state {
                 case .ready:
                     self.retryDelay = 0.25
+                    if binding.lan && self.requestedBinding == binding { self.startAdvertising() }
                 case .cancelled:
+                    self.stopAdvertising()
                     self.listener = nil
                     self.startListener() // Use the latest request even after several quick switches.
                 case .failed(let error):
+                    self.stopAdvertising()
                     self.listener = nil
                     next.cancel()
                     self.retryListener(after: error, port: binding.port)
@@ -152,6 +205,40 @@ final class WebServer: @unchecked Sendable {
         } catch {
             retryListener(after: error, port: binding.port)
         }
+    }
+
+    // All publication state belongs to the listener queue. VPN address changes need not
+    // change the default network path, so refresh the record only when the IP list changes.
+    private func startAdvertising() {
+        guard discoveryTimer == nil, inMemoryMode == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        discoveryTimer = timer
+        timer.schedule(deadline: .now(), repeating: .seconds(10), leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in self?.refreshAdvertisement() }
+        timer.resume()
+    }
+
+    private func stopAdvertising() {
+        guard let timer = discoveryTimer else { return }
+        timer.cancel()
+        discoveryTimer = nil
+        advertisedAddresses.removeAll()
+        listener?.service = nil
+    }
+
+    private func refreshAdvertisement(force: Bool = false) {
+        guard discoveryTimer != nil, let listener, let binding = requestedBinding, binding.lan else { return }
+        let addresses = Self.interfaceAddresses(includeVPN: true)
+        guard force || addresses != advertisedAddresses else { return }
+        let secret = tokenLock.withLock { token }
+        guard !addresses.isEmpty, !secret.isEmpty,
+              let txt = try? PrivateMacDiscovery.advertisement(addresses: addresses, port: binding.port, secret: secret) else {
+            advertisedAddresses.removeAll()
+            listener.service = nil
+            return
+        }
+        listener.service = NWListener.Service(name: "AgentTaskObserver", type: PrivateMacDiscovery.serviceType, txtRecord: txt)
+        advertisedAddresses = addresses
     }
 
     private func retryListener(after error: Error, port: UInt16) {
@@ -204,10 +291,14 @@ final class WebServer: @unchecked Sendable {
     }
 
     static func lanIPAddress() -> String? {
+        interfaceAddresses(includeVPN: false).first
+    }
+
+    private static func interfaceAddresses(includeVPN: Bool) -> [String] {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
         defer { freeifaddrs(ifaddr) }
-        var fallback: String?
+        var addresses: [String] = []
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
             let flags = Int32(current.pointee.ifa_flags)
@@ -218,13 +309,13 @@ final class WebServer: @unchecked Sendable {
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: host)
                     let name = String(cString: current.pointee.ifa_name)
-                    if name == "en0" { return ip }
-                    if fallback == nil, name.hasPrefix("en") { fallback = ip }
+                    if name == "en0" { addresses.insert(ip, at: 0) }
+                    else if name.hasPrefix("en") || (includeVPN && name.hasPrefix("utun")) { addresses.append(ip) }
                 }
             }
             ptr = current.pointee.ifa_next
         }
-        return fallback
+        return addresses
     }
 
     private static func tokenDirectory() -> URL {
@@ -363,6 +454,16 @@ final class WebServer: @unchecked Sendable {
             return
         }
 
+        if method == "GET" && path == "/api/identity" && requestedBinding?.lan == true {
+            let secret = tokenLock.withLock { token }
+            guard !secret.isEmpty, let nonce = query["nonce"],
+                  let proof = PrivateMacDiscovery.proof(nonce: nonce, endpoint: conn.currentPath?.localEndpoint, secret: secret) else {
+                sendJSON(conn, status: "400 Bad Request", object: ["error": "invalid_challenge"])
+                return
+            }
+            sendResponse(conn, status: "200 OK", contentType: "text/plain", body: Data(proof.utf8))
+            return
+        }
         if method == "POST" && path == "/api/pair" {
             handlePair(conn: conn, body: body)
             return
@@ -645,7 +746,8 @@ final class WebServer: @unchecked Sendable {
     private func handleApprove(conn: NWConnection, body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let idStr = obj["requestId"] as? String, let uuid = UUID(uuidString: idStr),
-              let choiceStr = obj["choice"] as? String, let choice = ApprovalChoice(rawValue: choiceStr) else {
+              let choiceStr = obj["choice"] as? String, let choice = ApprovalChoice(rawValue: choiceStr),
+              choice != .allowDirectory else {
             sendJSON(conn, status: "400 Bad Request", object: ["ok": false, "error": "参数无效"])
             return
         }
