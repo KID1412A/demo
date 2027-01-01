@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Midnight Poker</string>
+<key>CFBundleDisplayName</key><string>午夜牌局</string>
+<key>CFBundleExecutable</key><string>MidnightPoker</string>
+<key>CFBundleIdentifier</key><string>local.midnightpoker.desktop</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>Club.icns</string>
+<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>1.4.1</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.card-games</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
