@@ -73,6 +73,7 @@ struct AgentTaskItem: Identifiable, Equatable {
 
     var displayedState: TaskRunState { approvals.isEmpty ? state : .waiting }
     var approvals: [PendingApproval] = []
+    var workingDirectory: String? = nil
 }
 
 struct DashboardSnapshot {
@@ -136,6 +137,7 @@ enum DataCollector {
         item.approvalSession = nil
         item.terminalTargetId = nil
         item.approvals = []
+        item.workingDirectory = nil
         item.detail = "暂时无法核实终端，仅保留上次状态"
         return item
     }
@@ -471,6 +473,8 @@ enum DataCollector {
                 return unidentified
             }
             seenSessionIds.insert(sid)
+            let reported = runtime?.sessionID == sid ? runtime?.cwd : nil
+            let cwd = reported.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? processCwd(pid: agentPID)
             let displayTitle = !baseTitle.isEmpty ? baseTitle : cleanTabName(rawName)
             let destination = tabIdx == nil ? nil : targetId
             let label = tabIdx.map { "Tab \($0)" } ?? targetId
@@ -489,7 +493,7 @@ enum DataCollector {
                     title: topic, detail: detail.isEmpty ? "Pi · \(runState.rawValue)" : detail,
                     state: runState, terminalApp: terminalApp, terminalTargetId: destination, orphanPid: nil,
                     approvalSession: runtime?.sessionID == sid && !sid.isEmpty && destination != nil ? .pi(sid, pid: agentPID) : nil,
-                    agentKind: "pi"
+                    agentKind: "pi", workingDirectory: cwd
                 )
             } else if agentKind == "codex" {
                 let th = codexThreads[sid]
@@ -515,7 +519,7 @@ enum DataCollector {
                     terminalTargetId: destination,
                     orphanPid: nil,
                     approvalSession: sid.isEmpty ? nil : ApprovalSession(client: .codex, id: sid),
-                    agentKind: "codex"
+                    agentKind: "codex", workingDirectory: cwd
                 )
             } else if agentKind == "opencode" {
                 let oc = opencodeById[sid]
@@ -539,7 +543,7 @@ enum DataCollector {
                     terminalTargetId: destination,
                     orphanPid: nil,
                     approvalSession: runtime?.sessionID == sid && !sid.isEmpty ? .openCode(sid, pid: agentPID) : nil,
-                    agentKind: "opencode"
+                    agentKind: "opencode", workingDirectory: cwd ?? oc?.directory
                 )
             } else {
                 let route = routes[sid]
@@ -570,7 +574,7 @@ enum DataCollector {
                     terminalTargetId: destination,
                     orphanPid: nil,
                     approvalSession: sid.isEmpty ? nil : ApprovalSession(client: .claude, id: sid),
-                    agentKind: "claude"
+                    agentKind: "claude", workingDirectory: cwd ?? sess?.cwd
                 )
             }
         }
@@ -669,7 +673,8 @@ enum DataCollector {
                 terminalApp: nil,
                 terminalTargetId: nil,
                 orphanPid: s.pid,
-                approvalSession: ApprovalSession(client: .claude, id: s.sessionId), agentKind: "claude"
+                approvalSession: ApprovalSession(client: .claude, id: s.sessionId), agentKind: "claude",
+                workingDirectory: processCwd(pid: s.pid) ?? s.cwd
             ))
         }
 
@@ -2355,6 +2360,7 @@ enum DataCollector {
                   let source = tasks[index].openCode else { return false }
             tasks[index].state = runtime.taskState
             tasks[index].detail = source.detail(for: runtime.taskState)
+            if let path = runtime.cwd, path.hasPrefix("/") { tasks[index].workingDirectory = path }
             return true
         }
     }
@@ -2442,7 +2448,8 @@ enum DataCollector {
                 orphanPid: current.orphanPid,
                 approvalSession: current.approvalSession,
                 agentKind: current.agentKind,
-                approvals: current.approvals
+                approvals: current.approvals,
+                workingDirectory: runtime.cwd ?? current.workingDirectory
             )
             return true
         }

@@ -157,6 +157,11 @@ def smoke():
     # This signed fixture simulates an old panel with no deployment-protocol marker.
     assert not d.ROOT.parent.exists(), 'expected a fresh HOME before first panel launch'
     pid=d.start()
+    sockets=sp.check_output(['/usr/sbin/lsof','-nP','-a','-p',str(pid),f'-iTCP:{d.PORT}',
+                             '-sTCP:LISTEN','-Fn'],text=True,timeout=5)
+    listeners=[line[1:] for line in sockets.splitlines() if line.startswith('n')]
+    assert listeners==[f'127.0.0.1:{d.PORT}'],listeners
+    print('PASS fixture listens only on loopback',flush=True)
     assert (d.ROOT/'panel.sock').is_socket() and d.ROOT.stat().st_mode & 0o777 == 0o700
     print('PASS cold start without Library/Caches, legacy listener and Web ready',flush=True)
     web_security(pid)

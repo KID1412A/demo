@@ -13,7 +13,7 @@ trap 'rm -rf -- "$ICON_ROOT"' EXIT
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 
 swiftc -O -parse-as-library -framework AppKit -framework SwiftUI -framework Security -framework Network \
-  "$DIR/DataCollector.swift" "$DIR/CodexRecovery.swift" "$DIR/PinnedSessionsStore.swift" "$DIR/PanelUI.swift" "$DIR/WorkReview.swift" "$DIR/ReviewHistory.swift" "$DIR/ReviewModels.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
+  "$DIR/DataCollector.swift" "$DIR/CodexRecovery.swift" "$DIR/PinnedSessionsStore.swift" "$DIR/PanelUI.swift" "$DIR/GitWorkspace.swift" "$DIR/TaskCenter.swift" "$DIR/WorkspaceDetail.swift" "$DIR/WorkReview.swift" "$DIR/ReviewHistory.swift" "$DIR/ReviewModels.swift" "$DIR/AppMain.swift" "$DIR/PermissionBridge.swift" "$DIR/WebServer.swift" \
   -o "$BUILD_APP/Contents/MacOS/$APP_NAME"
 
 cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
@@ -43,6 +43,10 @@ cat > "$BUILD_APP/Contents/Info.plist" <<'EOF'
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>私有模式下，让已配对的手机在本地网络重新找到这台 Mac。</string>
+    <key>NSBonjourServices</key>
+    <array><string>_ato-mac._tcp</string></array>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

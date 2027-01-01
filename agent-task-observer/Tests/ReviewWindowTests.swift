@@ -86,7 +86,8 @@ struct WindowTests {
             names = []
             for window in get(app,"AXWindows") as? [AXUIElement] ?? [] {
                 let review = (get(window,"AXTitle") as? String) == "工作回顾"
-                if review == (kind != "panel") { visit(window,0) }
+                let center = (get(window,"AXTitle") as? String) == "任务中心"
+                if center ? kind == "center" : review == (kind != "panel" && kind != "center") { visit(window,0) }
             }
             usleep(80000)
         }
@@ -96,7 +97,8 @@ struct WindowTests {
     @MainActor static func press(_ title:String,_ win:NSWindow,read:Bool = false) async {
         let probe = Process()
         probe.executableURL = Bundle.main.executableURL
-        probe.arguments = ["--ax",read ? "read" : (win is NSPanel ? "panel" : "board"),title]
+        let target = win.title == "任务中心" ? "center" : (read ? "read" : (win is NSPanel ? "panel" : "board"))
+        probe.arguments = ["--ax",target,title]
         try! probe.run()
         while probe.isRunning { try? await Task.sleep(for:.milliseconds(25)) }
         if probe.terminationStatus != 0 { exit(probe.terminationStatus) }
@@ -107,7 +109,20 @@ struct WindowTests {
                                  tabLabel:"demo", title:"Test approval", detail:"", state:.running, terminalApp:.iterm2,
                                  terminalTargetId:"test", orphanPid:nil, approvalSession:.pi("test",pid:getpid()), agentKind:"pi")
         bridge.start(onPendingChange: {}, onMissingSession: { done in done() })
-        let modes = ["standard","zoom","summary","detail","floating","maximized","mini","topBanner","bottomBanner"]
+        var idle = task
+        idle.state = .done
+        precondition(AttentionKind.classify(idle, reply:"任务已完成") == nil)
+        precondition(AttentionKind.classify(idle, reply:"请确认下一步") == .confirm)
+        precondition(AttentionKind.classify(idle, reply:"请补充场景") == .answer)
+        precondition(AttentionKind.classify(idle, reply:"等待验收") == .verify)
+        precondition(AttentionKind.classify(idle, reply:"当前阻塞") == .blocked)
+        precondition(AttentionKind.classify(task, reply:"请确认下一步") == nil)
+        idle.state = .failed
+        precondition(AttentionKind.classify(idle, reply:"请确认") == .failure)
+        idle.terminalTargetId = nil
+        idle.approvalSession = nil
+        precondition(AttentionKind.classify(idle, reply:"已阻塞") == nil)
+        let modes = ["standard","zoom","summary","detail","floating","maximized","mini","topBanner","bottomBanner","center"]
         for mode in modes {
             for existing in [true,false] {
                 for decision in ["allow","deny"] {
@@ -164,22 +179,29 @@ struct WindowTests {
                         try await Task.sleep(for:.milliseconds(150))
                         precondition(MockFriday.active)
                     }
+                    var centerWindow: NSWindow?
+                    if mode == "center" {
+                        await press("待处理", panel)
+                        try await Task.sleep(for:.milliseconds(200))
+                        centerWindow = NSApp.windows.first { $0.title == "任务中心" && $0.isVisible }
+                        guard centerWindow != nil else { print("missing task center"); exit(7) }
+                    }
                     if !existing { try await enqueue() }
                     guard let request = model.pendingApprovals.first?.request else { print("missing approval"); exit(3) }
                     precondition(model.reviewActivity["pi:test"] == "待审批")
-                    if mode != "mini" { await press("返回审批",board) }
+                    if mode != "mini" && mode != "center" { await press("返回审批",board) }
                     try await Task.sleep(for:.milliseconds(100))
                     precondition(panel.attachedSheet == nil && panel.isVisible)
                     // AX can press a covered button. Check z-order separately before sending the decision.
                     let numbers = NSWindow.windowNumbers(options: [])?.map { $0.intValue } ?? []
-                    if mode != "mini" {
+                    if mode != "mini" && mode != "center" {
                         guard let a = numbers.firstIndex(of: panel.windowNumber),
                               let b = numbers.firstIndex(of: board.windowNumber), a < b else {
                             print("panel obscured",mode)
                             exit(6)
                         }
                     }
-                    await press(decision == "allow" ? "仅允许本次" : "拒绝", panel)
+                    await press(decision == "allow" ? "仅允许本次" : "拒绝", centerWindow ?? panel)
                     for _ in 0..<100 {
                         if !child.isRunning { break }
                         try await Task.sleep(for:.milliseconds(25))
@@ -195,6 +217,7 @@ struct WindowTests {
                         await press("重新归纳", board, read:true)
                     }
                     if mode == "detail" { await press("关闭详情", board, read:true) }
+                    centerWindow?.close()
                     if board.isMiniaturized { board.deminiaturize(nil) }
                     board.close()
                     try await Task.sleep(for:.milliseconds(200))

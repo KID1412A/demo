@@ -664,6 +664,26 @@ struct CollectorTests {
             return PermissionBridge.makeRequest(data, client: .pi)
         }
 
+        let base = "/Users/example/project/Sources"
+        func directory(_ dirs: [String], terminalOnly: Bool = false, tool: String = "edit") -> PendingApproval? {
+            let file = base + "/Main.swift"
+            let data = try! piTerminalPayload("\"\(file)\" · 替换 1 处", scope: file, risk: "跨工程编辑", terminalOnly: terminalOnly, tool: tool)
+            var request = try! JSONSerialization.jsonObject(with: data) as! [String:Any]
+            var args = request["tool_input"] as! [String:Any]
+            args["editDirectories"] = dirs
+            request["tool_input"] = args
+            return PermissionBridge.makeRequest(try! JSONSerialization.data(withJSONObject:request),client:.pi)
+        }
+        let dirGrant = directory([base,base+"/Tests"])!
+        precondition(dirGrant.canAllowDirectory && dirGrant.canAllowSimilar)
+        precondition(PermissionBridge.hookOutput(for:.allowDirectory,request:dirGrant) == Data("allowDirectory".utf8))
+        precondition(PermissionBridge.hookOutput(for:.allowSimilar,request:dirGrant) == Data("allowSimilar".utf8))
+        precondition(directory([base],terminalOnly:true) == nil)
+        precondition(directory([base],tool:"write") == nil)
+        for bad in [[],[base+"/other"],[base,base+"/../Other"],[base,base],[base,"/Users/example/secret"]] {
+            precondition(directory(bad) == nil)
+        }
+        print("PASS Pi directory grant: target, limits, disabled state, distinct choice")
         let suite = "固定 Pi 测试", suiteRisk = "本轮同目标仅复用固定 Pi 测试入口；扩展代码或测试变化后重审"
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let cmd = "/opt/homebrew/bin/node \(home)/.pi/agent/extensions/lib/run-tests.mjs"
@@ -709,6 +729,7 @@ struct CollectorTests {
         precondition(!once.canAllowSimilar && once.suggestionsData == nil && once.allowSimilarSummary == nil)
         precondition(once.details.contains("pwd"))
         precondition(PermissionBridge.hookOutput(for: .allowSimilar, request: once) == nil)
+        precondition(PermissionBridge.hookOutput(for: .allowDirectory, request: once) == nil)
         precondition(PermissionBridge.hookOutput(for: .allow, request: once) == Data("allow".utf8))
         precondition(PermissionBridge.hookOutput(for: .deny, request: once) == Data("deny".utf8))
         let terminal = parse(command("pwd"), "未来查询", "测试", terminal: true)!

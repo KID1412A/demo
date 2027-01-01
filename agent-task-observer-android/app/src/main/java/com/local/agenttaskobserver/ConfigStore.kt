@@ -13,7 +13,7 @@ enum class AccessMode(val key: String, val label: String, val subtitle: String) 
     USB("usb", "USB", "数据线端口转发")
 }
 
-data class ModeEndpoint(val baseUrl: String, val token: String) {
+data class ModeEndpoint(val baseUrl: String, val token: String, val mode: AccessMode) {
     val isConfigured: Boolean get() = baseUrl.isNotBlank() && token.isNotBlank()
 
     fun webUrl(): String {
@@ -135,7 +135,27 @@ object ConfigStore {
             // Reuse the Private mode token when plugging in USB if no separate USB token is set.
             tok = sp.getString("token_${AccessMode.PRIVATE.key}", "") ?: ""
         }
-        return ModeEndpoint(url, tok)
+        return ModeEndpoint(url, tok, mode)
+    }
+
+    private const val PRIVATE_HISTORY = "verified_private_urls"
+
+    internal fun privateHistory(ctx: Context): List<String> =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(PRIVATE_HISTORY, null)
+            .orEmpty().split(',').mapNotNull(PrivateMac::address).distinct().take(4)
+
+    // Only called after both identity verification and a live authenticated snapshot.
+    internal fun rememberPrivate(ctx: Context, expected: ModeEndpoint, address: String): Boolean {
+        require(PrivateMac.address(address) == address)
+        if (expected.mode != AccessMode.PRIVATE || endpoint(ctx) != expected) return false
+        val previous = privateHistory(ctx)
+        val history = (listOf(address) + previous).distinct().take(4)
+        if (previous == history && expected.baseUrl == address) return true
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("url_${AccessMode.PRIVATE.key}", address)
+            .putString(PRIVATE_HISTORY, history.joinToString(","))
+            .apply()
+        return true
     }
 
     fun inferMode(baseUrl: String): AccessMode {
@@ -221,6 +241,7 @@ object ConfigStore {
     ): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            instanceFollowRedirects = false
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
             setRequestProperty("Authorization", "Bearer $token")
@@ -239,6 +260,7 @@ object ConfigStore {
     fun httpPostJson(url: String, token: String, jsonBody: String, timeoutMs: Int = 5000): Pair<Int, String> {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             doOutput = true
             connectTimeout = timeoutMs
             readTimeout = timeoutMs

@@ -33,6 +33,8 @@ object SnapshotRepository {
 
     internal var snapshotRequest: (ModeEndpoint, (HttpURLConnection) -> Unit) -> Pair<Int, String> =
         { endpoint, onConnection ->
+            // The saved IP may have been reassigned while the phone was asleep.
+            if (endpoint.mode == AccessMode.PRIVATE) PrivateMac.verify(endpoint.baseUrl, endpoint.token)
             ConfigStore.httpGet(endpoint.apiUrl("/api/snapshot"), endpoint.token, 3500, onConnection)
         }
 
@@ -99,7 +101,12 @@ object SnapshotRepository {
                 // A changed URL or token must never keep using the previous endpoint's request.
                 existing?.cancel()
                 val state = RequestState()
-                val task = FutureTask(Callable { fetch(appCtx, endpoint, state) })
+                if (cachedEndpoint != endpoint) {
+                    cachedBody = null
+                    cachedEndpoint = null
+                    lastSuccessAtMs = 0L
+                }
+                val task = FutureTask(Callable { fetch(endpoint, state) })
                 request = ActiveRequest(endpoint, state, task)
                 inFlight = request
                 executor.execute(task)
@@ -130,7 +137,7 @@ object SnapshotRepository {
         snapshot(ctx.applicationContext, force = true)
     }
 
-    private fun fetch(ctx: Context, endpoint: ModeEndpoint, state: RequestState): Result {
+    private fun fetch(endpoint: ModeEndpoint, state: RequestState): Result {
         try {
             if (!endpoint.isConfigured) return staleOrFailure("未配置连接")
             Log.d(TAG, "snapshot network request")

@@ -35,11 +35,15 @@ struct PendingApproval: Identifiable, Equatable, Codable {
     var terminalOnly = false
     var detailsReference: ApprovalDetailsReference? = nil
 
+    var piEditDirectories: [String]? = nil
     var canAllowSimilar: Bool { !terminalOnly && suggestionsData != nil }
+    var canAllowDirectory: Bool {
+        session.client == .pi && tool == "edit" && canAllowSimilar && piEditDirectories?.isEmpty == false
+    }
 }
 
 enum ApprovalChoice: String {
-    case allow, allowSimilar, deny, terminal
+    case allow, allowSimilar, allowDirectory, deny, terminal
 }
 
 // Command hook and panel run the same signed application binary. Authorization is
@@ -218,6 +222,7 @@ final class PermissionBridge: @unchecked Sendable {
     func submit(_ choice: ApprovalChoice, for request: PendingApproval) -> Bool {
         if request.terminalOnly, choice != .terminal && choice != .deny { return false }
         if choice == .allowSimilar, !request.canAllowSimilar { return false }
+        if choice == .allowDirectory, !request.canAllowDirectory { return false }
         if let reference = request.detailsReference,
            Self.loadLargeRequest(root: root, id: request.id, reference: reference) == nil {
             Self.diagnose("panel_large_request_changed", requestID: request.id)
@@ -793,6 +798,7 @@ final class PermissionBridge: @unchecked Sendable {
                                                          options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
               let text = String(data: details, encoding: .utf8) else { return nil }
         let session: ApprovalSession
+        var directories: [String]?
         var rawSuggestions = (input["permission_suggestions"] as? [Any]).flatMap { $0.isEmpty ? nil : $0 }
         if client == .opencode {
             // Only the TUI process that launched this helper can receive its decision.
@@ -809,6 +815,18 @@ final class PermissionBridge: @unchecked Sendable {
             case .once: rawSuggestions = nil
             case .scoped: break
             }
+            if let raw = arguments["editDirectories"] {
+                guard tool == "edit", rawSuggestions != nil, input["terminal_only"] as? Bool != true,
+                      let dirs = raw as? [String], let base = dirs.first, dirs.count <= 4,
+                      Set(dirs).count == dirs.count, base.hasPrefix("/"), base != "/",
+                      base.wholeMatch(of: #/(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+/#) != nil,
+                      let end = operation.range(of: " · ", options: .backwards),
+                      let file = try? JSONDecoder().decode(String.self, from: Data(operation[..<end.lowerBound].utf8)),
+                      (file as NSString).deletingLastPathComponent == base,
+                      dirs.dropFirst().allSatisfy({ [base+"/Tests",base+"/tests",base+"/test"].contains($0) })
+                else { return nil }
+                directories = dirs
+            }
             // Match the runtime file published by this exact Pi process.
             session = .pi(sid, pid: getppid())
         } else {
@@ -820,7 +838,8 @@ final class PermissionBridge: @unchecked Sendable {
                                cwd: visibleText(cwd), tool: visibleText(tool), details: visibleText(text),
                                createdAt: now,
                                suggestionsData: suggestionsData, allowSimilarSummary: summary,
-                               terminalOnly: client == .pi && input["terminal_only"] as? Bool == true)
+                               terminalOnly: client == .pi && input["terminal_only"] as? Bool == true,
+                               piEditDirectories: directories)
     }
 
     private static func summarizeSuggestions(_ suggestions: [Any]) -> String? {
@@ -861,6 +880,7 @@ final class PermissionBridge: @unchecked Sendable {
 
     static func hookOutput(for choice: ApprovalChoice, request: PendingApproval) -> Data? {
         guard choice != .terminal || request.session.client == .pi else { return nil }
+        guard choice != .allowDirectory || request.canAllowDirectory else { return nil }
         if request.session.client == .opencode {
             guard choice == .allow || choice == .deny else { return nil }
             return Data((choice == .allow ? "once" : "reject").utf8)

@@ -408,6 +408,33 @@ struct ObserverRootView: View {
     var onCopyWebURL: () -> String = { "" }
     var onShowPairingQR: () -> Void = {}
     var onShowReview: () -> Void = {}
+    @StateObject private var taskCenter = TaskCenter()
+
+    private func showCenter(_ tab: TaskCenter.Tab, task: String? = nil) {
+        taskCenter.show(tab, task: task, model: model, approval: { request, item in
+            AnyView(approvalDetails(request, item: item))
+        }, jump: { item in jumpToTerminal(item) })
+    }
+
+    private var attentionCount: Int {
+        model.snapshot.tasks.filter { taskCenter.attention($0) != nil }.count
+    }
+
+    @ViewBuilder private func workspaceLine(_ item: AgentTaskItem) -> some View {
+        if let repo = taskCenter.scan.workspace(item.workingDirectory) {
+            let risk = taskCenter.scan.risk(repo.root, tasks: model.snapshot.tasks)
+            Button { showCenter(.workspace, task: item.id) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: risk == nil ? "arrow.triangle.branch" : "exclamationmark.triangle.fill")
+                    Text("\(repo.name) · \(repo.branch)").lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 2)
+                    Text(risk ?? repo.summary).lineLimit(1)
+                }.font(.system(size: scaled(10), weight: .medium))
+                    .foregroundColor(repo.hasConflict ? .red : (risk == nil ? .cyan : .orange))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).help("查看工作目录变更：\(repo.root)")
+        }
+    }
     var webModeProvider: () -> WebAccessMode = { .privateLAN }
     var onSelectWebMode: (WebAccessMode) -> Void = { _ in }
     var onRotateToken: () -> Void = {}
@@ -462,6 +489,13 @@ struct ObserverRootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: model.snapshot.tasks, initial: true) { _, tasks in taskCenter.update(tasks) }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                taskCenter.update(model.snapshot.tasks)
+            }
+        }
         .onChange(of: model.snapshot.tasks.map(\.id)) { _, ids in
             if let replyingTaskID, !ids.contains(replyingTaskID) {
                 closeQuickReply()
@@ -531,6 +565,8 @@ struct ObserverRootView: View {
                    ? "设置防休眠时间段（\(SleepSchedule.rangeLabel(startMinute: model.sleepStartMinute, endMinute: model.sleepEndMinute))）…"
                    : "设置防休眠时间段（当前全天）…", action: onConfigureSleepSchedule)
             Divider()
+            Button("需要我处理（\(attentionCount)）") { showCenter(.inbox) }
+            Button("工作空间") { showCenter(.workspace) }
             Button("工作回顾", action: onShowReview)
             Button("全部历史会话") { showSessionHistory = true }
             Button(model.manualRefresh == .running ? "刷新中…" : "立即刷新") { model.refreshManually() }
@@ -622,6 +658,13 @@ struct ObserverRootView: View {
 
             Spacer(minLength: compact ? 2 : 6)
 
+            if !compact || isBannerMode {
+                Button { showCenter(.inbox) } label: {
+                    Label("待处理 \(attentionCount)", systemImage: "tray")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(attentionCount > 0 ? Color.orange : Color.secondary)
+                }.buttonStyle(.plain).help("需要我处理")
+            }
             if isBannerMode {
                 bannerQuotaPills
                 Spacer(minLength: 6)
@@ -707,6 +750,9 @@ struct ObserverRootView: View {
                     }.buttonStyle(.plain).help("全部历史会话")
                 }
                 Menu {
+                    Button("需要我处理（\(attentionCount)）") { showCenter(.inbox) }
+                    Button("工作空间") { showCenter(.workspace) }
+                    Divider()
                     Button("工作回顾", action: onShowReview)
                     if compact {
                         Button("全部历史会话") { showSessionHistory = true }
@@ -1192,6 +1238,7 @@ struct ObserverRootView: View {
             } else {
                 VStack(alignment: .leading, spacing: scaled(6)) {
                     taskSummary(item, accent: accent)
+                    workspaceLine(item)
                     if item.terminalApp == .iterm2, let targetId = item.terminalTargetId, !targetId.isEmpty {
                         quickReplySection(for: item, targetId: targetId, accent: accent)
                     }
@@ -1233,6 +1280,9 @@ struct ObserverRootView: View {
             if SessionPinning.key(for: item) != nil { pinMenuTaskID = item.id }
         })
         .contextMenu {
+            if item.workingDirectory != nil {
+                Button("查看工作目录变更") { showCenter(.workspace, task: item.id) }
+            }
             if SessionPinning.key(for: item) != nil {
                 Button(model.isPinned(item) ? "取消置顶" : "置顶会话") { togglePin(item) }
             }
@@ -1955,13 +2005,21 @@ struct ObserverRootView: View {
                         }
                         if request.canAllowSimilar {
                             bannerApprovalButton(
-                                request.session.client == .pi ? "本任务允许同类" : "同类全部允许",
+                                request.canAllowDirectory ? "本轮仅此文件" : (request.session.client == .pi ? "本任务允许同类" : "同类全部允许"),
                                 role: .secondary
                             ) {
                                 respond(.allowSimilar, to: request, item: item)
                             }
                             .disabled(isSubmitting)
                         }
+                    }
+                    if request.canAllowDirectory {
+                        bannerApprovalButton("本轮允许目录编辑", role: .secondary) {
+                            respond(.allowDirectory, to: request, item: item)
+                        }
+                        .disabled(isSubmitting)
+                        .help(directoryHint(request))
+                        .accessibilityHint(Text(directoryHint(request)))
                     }
                     HStack(spacing: 6) {
                         bannerApprovalButton("拒绝", role: .destructive) {
@@ -2071,6 +2129,11 @@ struct ObserverRootView: View {
         }
     }
 
+    private func directoryHint(_ request: PendingApproval) -> String {
+        "仅本轮编辑以下目录直属已有普通源码，不含新建、覆盖、删除或执行：\n" +
+            (request.piEditDirectories ?? []).joined(separator: "\n")
+    }
+
     @ViewBuilder
     private func approvalButtons(_ request: PendingApproval, item: AgentTaskItem) -> some View {
         let isSubmitting = submittingApprovals.contains(request.id)
@@ -2079,8 +2142,15 @@ struct ObserverRootView: View {
                 .disabled(isSubmitting)
         }
         if request.canAllowSimilar {
-            approvalButton(request.session.client == .pi ? "本任务允许同文件同操作" : "同类全部允许") { respond(.allowSimilar, to: request, item: item) }
+            approvalButton(request.canAllowDirectory ? "本轮仅此文件" : (request.session.client == .pi ? "本任务允许同文件同操作" : "同类全部允许")) {
+                respond(.allowSimilar, to: request, item: item)
+            }.disabled(isSubmitting)
+        }
+        if request.canAllowDirectory {
+            approvalButton("本轮允许目录编辑") { respond(.allowDirectory, to: request, item: item) }
                 .disabled(isSubmitting)
+                .help(directoryHint(request))
+                .accessibilityHint(Text(directoryHint(request)))
         }
         approvalButton("拒绝") { respond(.deny, to: request, item: item) }
             .disabled(isSubmitting)
@@ -2126,6 +2196,7 @@ struct ObserverRootView: View {
             switch choice {
             case .allow: showNotice("已发送「仅允许本次」的决定。")
             case .allowSimilar: showNotice(request.session.client == .pi ? "本任务已允许该文件的同一操作。" : "已发送「同类全部允许」的决定。")
+            case .allowDirectory: showNotice("已提交本轮目录编辑授权；换轮后失效。")
             case .deny: showNotice("已发送「拒绝」的决定。")
             case .terminal: showNotice("已交回终端，请在终端完成授权。")
             }

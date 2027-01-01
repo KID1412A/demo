@@ -29,8 +29,10 @@ class ApprovalActionReceiver : BroadcastReceiver() {
 
         executor.execute {
             try {
-                val ep = ConfigStore.endpoint(appCtx)
+                val mode = ConfigStore.activeMode(appCtx)
+                val ep = ConfigStore.endpoint(appCtx, mode)
                 if (!ep.isConfigured) return@execute
+                if (mode == AccessMode.PRIVATE) PrivateMac.verify(ep.baseUrl, ep.token)
                 val payload = JSONObject()
                     .put("requestId", requestId)
                     .put("choice", choice)
